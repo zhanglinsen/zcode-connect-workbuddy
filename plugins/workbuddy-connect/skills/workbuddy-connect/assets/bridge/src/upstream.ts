@@ -89,12 +89,35 @@ export interface WorkBuddyCreditAccount {
   packageName: string
   remain: number
   size: number
+  /** 包到期时刻（ms）；上游未给或无法解析时缺省。积分到期风险据此计算。 */
+  endTimeMs?: number
 }
 
 /** Aggregated credit answer for one credential. */
 export interface WorkBuddyCredits {
   total: number
   accounts: readonly WorkBuddyCreditAccount[]
+}
+
+/** Today's check-in activity state (CN billing host only). */
+export interface WorkBuddyCheckinStatus {
+  active: boolean
+  todayCheckedIn: boolean
+  streakDays: number
+  dailyCredit: number
+  todayCredit: number
+  isStreakDay: boolean
+  nextStreakDay: number
+  streakBonusDays: number
+  streakBonusCredit: number
+  claimButtonText?: string
+}
+
+/** The reward a successful daily check-in granted. */
+export interface WorkBuddyCheckinClaim {
+  credit: number
+  streakDays: number
+  isStreakDay: boolean
 }
 
 /** Token refresh answer; fields the upstream omits stay absent. */
@@ -408,6 +431,18 @@ function billingHeaders(credential: WorkBuddyCredential): Record<string, string>
   }
   if (credential.domain !== '') headers['X-Domain'] = credential.domain
   return headers
+}
+
+/** Parse the billing host's `EndTime` (`YYYY-MM-DD HH:mm:ss` or epoch) into ms; undefined when absent. */
+function parseBillingEndTime(value: unknown): { endTimeMs?: number } {
+  if (typeof value === 'number' && value > 0) {
+    return { endTimeMs: value > 1e12 ? value : value * 1000 }
+  }
+  if (typeof value === 'string' && value !== '') {
+    const parsed = Date.parse(value.replace(' ', 'T'))
+    if (!Number.isNaN(parsed)) return { endTimeMs: parsed }
+  }
+  return {}
 }
 
 /**
@@ -816,9 +851,67 @@ export class WorkBuddyUpstreamClient {
         packageName: typeof account['PackageName'] === 'string' ? account['PackageName'] : '(unnamed)',
         remain,
         size: size > 0 ? size : numberField('CapacitySize'),
+        ...parseBillingEndTime(account['EndTime']),
       })
     }
     return { total, accounts }
+  }
+
+  /** Query today's check-in status without changing account state. CN billing only. */
+  async fetchCheckinStatus(credential: WorkBuddyCredential): Promise<WorkBuddyCheckinStatus> {
+    if (regionOf(credential.domain) === 'global') {
+      throw new Error('workbuddy check-in activity is CN-only; the global billing host does not serve it')
+    }
+    const response = await fetch(`${billingBase(credential)}/v2/billing/meter/checkin-activity-status`, {
+      method: 'POST',
+      headers: billingHeaders(credential),
+      body: '{}',
+      signal: AbortSignal.timeout(JSON_TIMEOUT_MS),
+    })
+    const envelope = await readEnvelope(response)
+    if (!response.ok || envelope.code !== 0) throw envelopeError(response.status, envelope)
+    const data = typeof envelope.data === 'object' && envelope.data !== null
+      ? envelope.data as Record<string, unknown>
+      : {}
+    const numberField = (key: string): number => typeof data[key] === 'number' ? data[key] as number : 0
+    return {
+      active: data['active'] === true,
+      todayCheckedIn: data['today_checked_in'] === true,
+      streakDays: numberField('streak_days'),
+      dailyCredit: numberField('daily_credit'),
+      todayCredit: numberField('today_credit'),
+      isStreakDay: data['is_streak_day'] === true,
+      nextStreakDay: numberField('next_streak_day'),
+      streakBonusDays: numberField('streak_bonus_days'),
+      streakBonusCredit: numberField('streak_bonus_credit'),
+      ...typeof data['claim_button_text'] === 'string' && data['claim_button_text'] !== ''
+        ? { claimButtonText: data['claim_button_text'] }
+        : {},
+    }
+  }
+
+  /** Claim today's check-in reward. A WRITE against the billing host: CN only, explicit caller. */
+  async claimDailyCheckin(credential: WorkBuddyCredential): Promise<WorkBuddyCheckinClaim> {
+    if (regionOf(credential.domain) === 'global') {
+      throw new Error('workbuddy check-in activity is CN-only; the global billing host does not serve it')
+    }
+    const response = await fetch(`${billingBase(credential)}/v2/billing/meter/daily-checkin`, {
+      method: 'POST',
+      headers: billingHeaders(credential),
+      body: '{}',
+      signal: AbortSignal.timeout(JSON_TIMEOUT_MS),
+    })
+    const envelope = await readEnvelope(response)
+    if (!response.ok || envelope.code !== 0) throw envelopeError(response.status, envelope)
+    const data = typeof envelope.data === 'object' && envelope.data !== null
+      ? envelope.data as Record<string, unknown>
+      : {}
+    const numberField = (key: string): number => typeof data[key] === 'number' ? data[key] as number : 0
+    return {
+      credit: numberField('credit'),
+      streakDays: numberField('streak_days'),
+      isStreakDay: data['is_streak_day'] === true,
+    }
   }
 
   /**

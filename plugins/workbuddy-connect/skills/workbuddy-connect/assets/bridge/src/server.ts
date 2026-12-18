@@ -15,6 +15,11 @@ export interface RegionStore {
   resolve(): Promise<any>
   current(): Promise<any>
   status(): Promise<any>
+  /**
+   * 换号钩子（可选，只有池化存储实现）：chat 被上游以账号级错误拒绝时，
+   * 记录这次失败并返回下一个可用凭据；无号可换或非账号级错误返回 undefined。
+   */
+  rotate?(failed: unknown, kind: string, model?: string): Promise<unknown | undefined>
 }
 export interface BridgeOptions {
   token: string
@@ -33,6 +38,10 @@ const MAX_BODY = 64 * 1024 * 1024
 const RESEND_ATTEMPTS = 2
 /** Base backoff for a resend; multiplied by the attempt number. */
 const RESEND_DELAY_MS = 400
+/** 池模式下账号级失败允许的最大换号次数。 */
+const FAILOVER_ATTEMPTS = 2
+/** 会触发换号的错误类别：账号的问题，不是请求的问题。 */
+const SWITCHABLE_KINDS = new Set(['hard_credit', 'soft_rate', 'session_dead', 'server'])
 /** Ceiling for the request body kept beside a rejection, in bytes. */
 const CAPTURE_LIMIT = 8 * 1024 * 1024
 
@@ -266,6 +275,15 @@ export function createBridge(options: BridgeOptions) {
       for (let resend = 0; !result.ok && resend < RESEND_ATTEMPTS && isAdvisoryBlock(result); resend++) {
         await new Promise(resolve => setTimeout(resolve, RESEND_DELAY_MS * (resend + 1)))
         if (controller.signal.aborted) break
+        result = await client.chatStream(credential, prepared, controller.signal)
+      }
+      // 账号级失败（429/402/401/502）换下一个池内账号再试一次；400 一类不换。
+      // 换号只发生在流开始之前——一旦上游开始回 SSE，这轮对话就钉在这个账号上。
+      for (let failover = 0; !result.ok && failover < FAILOVER_ATTEMPTS; failover++) {
+        if (!SWITCHABLE_KINDS.has(result.kind) || controller.signal.aborted) break
+        const next = await options.stores[region].rotate?.(credential, result.kind, String(body.model))
+        if (next === undefined || next === credential) break
+        credential = next
         result = await client.chatStream(credential, prepared, controller.signal)
       }
       if (!result.ok) {

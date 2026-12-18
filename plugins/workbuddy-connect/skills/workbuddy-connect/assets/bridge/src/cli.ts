@@ -6,8 +6,9 @@ import { pathToFileURL } from 'node:url'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { existsSync, renameSync } from 'node:fs'
 import { randomBytes } from 'node:crypto'
-import { RegionCredentialStore } from './auth.ts'
+import { RegionCredentialStore, discoverDesktopAccounts } from './auth.ts'
 import { WorkBuddyUpstreamClient } from './upstream.ts'
+import { PooledRegionStore, WorkBuddyPoolStore } from './pool-store.ts'
 import { createBridge, type Region } from './server.ts'
 import { writeJsonAtomic } from './storage.ts'
 import { packageName, packageVersion } from './version.ts'
@@ -78,6 +79,8 @@ export function usage(program = programName()): string {
     '  remove-opencode       undo install-opencode, keeping unrelated providers',
     '  smoke                 one real call through the bridge (spends credits).',
     '                        Requires --region cn|global --model ID',
+    '  pool                  inspect the local account pool (read-only credits +',
+    '                        check-in status). --claim also claims CN daily check-in',
     '',
     'The bridge serves one wire protocol only: OpenAI Responses',
     '(<base>/<region>/v1/responses). ZCode registers it as `openai-responses`, and',
@@ -111,6 +114,7 @@ function initializeArguments(): void {
       'codex-config': { type: 'string' }, 'codex-catalog': { type: 'string' },
       'opencode-config': { type: 'string' },
       'free-only': { type: 'boolean' }, 'keep-default': { type: 'boolean' },
+      claim: { type: 'boolean' },
       help: { type: 'boolean', short: 'h' }, version: { type: 'boolean', short: 'v' },
     } })
   } catch (error: any) {
@@ -183,6 +187,46 @@ function storesFor(directory: string): Record<Region, RegionCredentialStore> {
   })])) as Record<Region, RegionCredentialStore>
 }
 
+/** billing 的包余量 → 池的积分快照（到期风险按包 EndTime 推导）。 */
+function creditsToSnapshot(credits: { total: number, accounts: ReadonlyArray<{ remain: number, endTimeMs?: number }> }): {
+  total: number, expiringSoon: number, nearestExpiryMs?: number
+} {
+  const windowEnd = Date.now() + 3 * 24 * 60 * 60_000
+  let expiringSoon = 0
+  let nearestExpiryMs: number | undefined
+  for (const account of credits.accounts) {
+    if (account.remain <= 0 || account.endTimeMs === undefined || account.endTimeMs > windowEnd) continue
+    expiringSoon += account.remain
+    nearestExpiryMs = nearestExpiryMs === undefined ? account.endTimeMs : Math.min(nearestExpiryMs, account.endTimeMs)
+  }
+  return { total: credits.total, expiringSoon, ...(nearestExpiryMs !== undefined ? { nearestExpiryMs } : {}) }
+}
+
+/**
+ * 自动签到巡检（国内区）：扫全部已发现账号，到点未签就领。
+ * 只在 serve 且 WORKBUDDY_AUTO_CHECKIN=1 时被调；输出走 stderr 且不含任何凭据字段。
+ */
+async function checkinSweep(client: WorkBuddyUpstreamClient, directory: string): Promise<void> {
+  const store = new WorkBuddyPoolStore(directory, 'cn')
+  const accounts = await discoverDesktopAccounts('cn')
+  for (const account of accounts) {
+    let credential = account.credential
+    if (credential.expiresAtMs <= Date.now()) {
+      try { credential = { ...credential, accessToken: (await client.refreshToken(credential)).accessToken } }
+      catch { continue }
+    }
+    const status = await client.fetchCheckinStatus(credential).catch(() => undefined)
+    if (status === undefined || !status.active || status.todayCheckedIn) continue
+    const claimed = await client.claimDailyCheckin(credential).catch((error: any) => ({ error: String(error?.message ?? error) }))
+    console.error(JSON.stringify({
+      service: 'workbuddy-connect', event: 'auto-checkin',
+      account: account.fingerprint.slice(0, 8),
+      ...('error' in claimed) ? { error: claimed.error } : { credit: claimed.credit, streakDays: claimed.streakDays },
+    }))
+    void store
+  }
+}
+
 async function selectedInstallRegions(choice: RegionChoice): Promise<Region[]> {
   const stores = storesFor(stateDir)
   const statuses = Object.fromEntries(await Promise.all((['cn', 'global'] as const).map(async region => [region, await stores[region].status()]))) as Record<Region, { state: string }>
@@ -227,6 +271,45 @@ export async function main(): Promise<void> {
     if (removalIsBlocked(reports)) process.exitCode = 2
     return
   }
+  // 账号池巡检：不走桥，直接对上游读积分/签到状态；--claim 才是写操作。
+  if (command === 'pool') {
+    const client = new WorkBuddyUpstreamClient()
+    const regionChoicePool = parseRegionChoice(args.values.region)
+    const regions = regionChoicePool === 'auto' ? (['cn', 'global'] as const) : (regionChoicePool === 'both' ? (['cn', 'global'] as const) : [regionChoicePool])
+    const claim = args.values.claim === true
+    for (const region of regions) {
+      const store = new WorkBuddyPoolStore(stateDir, region)
+      const accounts = await discoverDesktopAccounts(region)
+      const rows = []
+      for (const account of accounts) {
+        const fact = await store.fact(account.fingerprint)
+        const credits = await client.fetchCredits(account.credential).catch(() => undefined)
+        if (credits !== undefined) {
+          await store.recordCredits(account.fingerprint, creditsToSnapshot(credits))
+        }
+        const row: Record<string, unknown> = {
+          id: account.fingerprint.slice(0, 8),
+          nickname: account.credential.nickname,
+          expiresAtMs: account.credential.expiresAtMs,
+          credits: credits?.total ?? fact.credits?.total ?? '(unknown)',
+          ...(fact.probe !== undefined ? { lastProbe: fact.probe } : {}),
+        }
+        // 签到是国内区活动；--claim 才写，普通巡检只读状态。
+        if (region === 'cn') {
+          const status = await client.fetchCheckinStatus(account.credential).catch((error: any) => ({ error: String(error?.message ?? error) }))
+          if (claim && 'active' in status && status.active && !status.todayCheckedIn) {
+            const claimed = await client.claimDailyCheckin(account.credential).catch((error: any) => ({ error: String(error?.message ?? error) }))
+            row['checkin'] = { ...status, claimed: !('error' in claimed) ? claimed : { error: claimed.error } }
+          } else {
+            row['checkin'] = status
+          }
+        }
+        rows.push(row)
+      }
+      console.log(JSON.stringify({ region, factsFile: store.file, accounts: rows }, null, 2))
+    }
+    return
+  }
   let config: State
   try {
     config = await state(command === 'serve')
@@ -259,11 +342,30 @@ export async function main(): Promise<void> {
     return body
   }
   if (command === 'serve') {
-    const stores = storesFor(stateDir)
-    const bridge = createBridge({ token: config.token, port: config.port, stores, stateDir, client: new WorkBuddyUpstreamClient() })
+    const client = new WorkBuddyUpstreamClient()
+    const plain = storesFor(stateDir)
+    // 账号池默认关（单账号行为不变）；WORKBUDDY_POOL=1 打开发现与换号。
+    const poolEnabled = process.env.WORKBUDDY_POOL === '1'
+    const stores = poolEnabled
+      ? Object.fromEntries((['cn', 'global'] as const).map(region => [region, new PooledRegionStore({
+        region, stateDir, current: plain[region], client, enabled: true,
+      })])) as Record<Region, PooledRegionStore>
+      : plain
+    const bridge = createBridge({ token: config.token, port: config.port, stores, stateDir, client })
     const url = await bridge.listen()
     await writeJsonAtomic(join(stateDir, 'runtime.json'), { pid: process.pid, url, startedAt: new Date().toISOString() })
-    console.log(JSON.stringify({ service: 'workbuddy-connect', url, pid: process.pid }))
+    console.log(JSON.stringify({ service: 'workbuddy-connect', url, pid: process.pid, pool: poolEnabled }))
+    // 自动签到（默认关）：WORKBUDDY_AUTO_CHECKIN=1 时每 30 分钟扫一次国内区账号。
+    if (process.env.WORKBUDDY_AUTO_CHECKIN === '1') {
+      const sweep = async (): Promise<void> => {
+        try { await checkinSweep(client, stateDir) } catch (error: any) {
+          console.error(`workbuddy-connect: auto checkin sweep failed: ${String(error?.message ?? error)}`)
+        }
+      }
+      const timer = setInterval(() => { void sweep() }, 30 * 60_000)
+      timer.unref?.()
+      setTimeout(() => { void sweep() }, 60_000).unref?.()
+    }
     for (const signal of ['SIGINT', 'SIGTERM'] as const) process.once(signal, () => { void bridge.close().then(() => process.exit(0)) })
     return
   }

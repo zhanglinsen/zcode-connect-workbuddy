@@ -2,6 +2,34 @@
 
 按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 组织，版本号遵循 [SemVer](https://semver.org/lang/zh-CN/)。
 
+## [2.6.0] - 2026-12-18
+
+**账号池（核心）+ 自动签到**：本机多个 WorkBuddy 账号可以互相接济，签到不再手动点。
+
+### Added
+
+- `src/pool.ts`（纯计算层）：探测结论、排除冷却、名册排序。排序对齐上游实测规则——
+  可用优先 → 积分 3 天内到期者优先（先花快过期的）→ 先到期者优先 → 同瞬间到期保持现任
+  （避免随花销横跳）→ 积分多者优先 → 凭据有效期长者优先 → 指纹决胜（全序、可复现）。
+  冷却窗口：限流 30 分钟、积分耗尽 1 天、凭据被拒 6 小时、服务器/传输错误 1 分钟。
+- `src/pool-store.ts`：事实存储 `pool-<region>.json`（只记探测结论与积分快照，**绝不存
+  token**）与 `PooledRegionStore`（实现桥的 `RegionStore`：多账号择优计费、失败换号）。
+- `src/auth.ts` 新增 `discoverDesktopAccounts()`：扫描认证目录全部 `workbuddy-desktop*.info`
+  （含备份），先用**明文** uid/domain 做区域过滤与指纹去重（零 Electron spawn），同一账号
+  按 mtime 从新到旧取第一个能解封的文件。`accountFingerprint` / `isCredential` /
+  `accountCachePath` 导出。
+- 换号边界：只在 chat 被账号级错误拒绝时触发（429/402/401/502，即
+  `hard_credit`/`soft_rate`/`session_dead`/`server`），400 一类客户端错误不换、
+  流开始后不换（一旦上游开始回 SSE，这轮对话就钉在当前账号上），最多换 2 次。
+- `src/upstream.ts` 新增 `fetchCheckinStatus()` / `claimDailyCheckin()`（国内区专用，
+  global 明确报不支持）；`fetchCredits` 的账单包现在解析 `EndTime`（池据此计算到期风险）。
+- CLI：`pool` 命令——只读巡检本机账号池（积分 + 签到状态）；`--claim` 才写（领签到）。
+- 自动签到（默认关）：`serve` 时设 `WORKBUDDY_AUTO_CHECKIN=1`，每 30 分钟扫一次国内区
+  账号，到点未签就领；输出走 stderr，只含指纹前 8 位与积分数量。
+- 池默认关：`WORKBUDDY_POOL=1` 才启用发现与换号；关闭时行为与单账号版逐字节一致。
+- 测试：`tests/pool.test.ts`——排序语义、冷却过期、现任粘性（窄口径）、结论映射、
+  事实文件往返且无 token 字段、发现去重（明文 uid 去重 + 区域过滤）、池关闭等价单账号。
+
 ## [2.5.0] - 2026-12-18
 
 **global 国际版支持**：目录读取走官方客户端自己的 `/v3/config` 文档，聊天与账单头对齐官方客户端形态。
