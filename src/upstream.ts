@@ -9,6 +9,7 @@
 
 import { randomUUID } from 'node:crypto'
 import type { WorkBuddyCredential } from './auth.ts'
+import type { WorkBuddyDeviceHeaders } from './device.ts'
 import type { ProbeAttempt } from './probe.ts'
 import { PROBE_MAX_TOKENS, PROBE_PROMPT } from './probe.ts'
 
@@ -360,7 +361,7 @@ function commonHeaders(credential: WorkBuddyCredential): Record<string, string> 
 }
 
 /** Chat request headers, including the X-No-* conventions the official CLI uses. */
-function chatHeaders(credential: WorkBuddyCredential): Record<string, string> {
+function chatHeaders(credential: WorkBuddyCredential, device: WorkBuddyDeviceHeaders = {}): Record<string, string> {
   const headers: Record<string, string> = {
     ...commonHeaders(credential),
     'Content-Type': 'application/json',
@@ -381,6 +382,8 @@ function chatHeaders(credential: WorkBuddyCredential): Record<string, string> {
   // "失败就等于掉登录"的一跳，它的字节不跟随 chat 的对齐变化。
   headers['X-CodeBuddy-Request'] = '1'
   headers['Accept-Language'] = acceptLanguageOf(credential)
+  // 设备标识对（虚拟派生档）：只进 chat / billing 两族；refresh 与目录读取不加。
+  Object.assign(headers, device)
   return headers
 }
 
@@ -407,7 +410,7 @@ function refreshHeaders(credential: WorkBuddyCredential): Record<string, string>
 }
 
 /** Billing request headers. */
-function billingHeaders(credential: WorkBuddyCredential): Record<string, string> {
+function billingHeaders(credential: WorkBuddyCredential, device: WorkBuddyDeviceHeaders = {}): Record<string, string> {
   const headers: Record<string, string> = {
     'Authorization': `Bearer ${credential.accessToken}`,
     'Accept': 'application/json',
@@ -430,6 +433,8 @@ function billingHeaders(credential: WorkBuddyCredential): Record<string, string>
     headers['X-Tenant-Id'] = credential.enterpriseId
   }
   if (credential.domain !== '') headers['X-Domain'] = credential.domain
+  // 设备标识对与 chat 同源：同一个客户端这个说法要在两条路径上都成立。
+  Object.assign(headers, device)
   return headers
 }
 
@@ -633,17 +638,33 @@ export function mergeModelRosters(
 }
 
 export class WorkBuddyUpstreamClient {
+  private readonly deviceResolver: ((credential: WorkBuddyCredential) => Promise<WorkBuddyDeviceHeaders>) | undefined
+
+  /**
+   * `device` 注入设备头解析（默认不注入 = 永不发设备头）。桥在 serve 时把
+   * `deviceHeadersFor(stateDir, credential)` 传进来；测试传自己的桩。
+   */
+  constructor(options: { device?: (credential: WorkBuddyCredential) => Promise<WorkBuddyDeviceHeaders> } = {}) {
+    this.deviceResolver = options.device
+  }
+
+  private async devicePair(credential: WorkBuddyCredential): Promise<WorkBuddyDeviceHeaders> {
+    if (this.deviceResolver === undefined) return {}
+    try { return await this.deviceResolver(credential) } catch { return {} }
+  }
+
   /** POST the chat endpoint; a successful answer is the raw SSE response. */
   async chatStream(
     credential: WorkBuddyCredential,
     bodyJson: string,
     signal?: AbortSignal,
   ): Promise<WorkBuddyChatResult> {
+    const device = await this.devicePair(credential)
     let response: Response
     try {
       response = await fetch(`${chatBase(credential)}/v2/chat/completions`, {
         method: 'POST',
-        headers: { ...chatHeaders(credential), 'Authorization': `Bearer ${credential.accessToken}` },
+        headers: { ...chatHeaders(credential, device), 'Authorization': `Bearer ${credential.accessToken}` },
         body: bodyJson,
         ...signal === undefined ? {} : { signal },
       })
@@ -808,7 +829,7 @@ export class WorkBuddyUpstreamClient {
     ].join(':')
     const response = await fetch(`${billingBase(credential)}/v2/billing/meter/get-user-resource`, {
       method: 'POST',
-      headers: billingHeaders(credential),
+      headers: billingHeaders(credential, await this.devicePair(credential)),
       body: JSON.stringify({
         PageNumber: 1,
         PageSize: 100,
@@ -864,7 +885,7 @@ export class WorkBuddyUpstreamClient {
     }
     const response = await fetch(`${billingBase(credential)}/v2/billing/meter/checkin-activity-status`, {
       method: 'POST',
-      headers: billingHeaders(credential),
+      headers: billingHeaders(credential, await this.devicePair(credential)),
       body: '{}',
       signal: AbortSignal.timeout(JSON_TIMEOUT_MS),
     })
@@ -897,7 +918,7 @@ export class WorkBuddyUpstreamClient {
     }
     const response = await fetch(`${billingBase(credential)}/v2/billing/meter/daily-checkin`, {
       method: 'POST',
-      headers: billingHeaders(credential),
+      headers: billingHeaders(credential, await this.devicePair(credential)),
       body: '{}',
       signal: AbortSignal.timeout(JSON_TIMEOUT_MS),
     })
@@ -941,11 +962,12 @@ export class WorkBuddyUpstreamClient {
     }
     if (effort !== undefined) payload['reasoning_effort'] = effort
 
+    const device = await this.devicePair(credential)
     let response: Response
     try {
       response = await fetch(`${chatBase(credential)}/v2/chat/completions`, {
         method: 'POST',
-        headers: { ...chatHeaders(credential), 'Authorization': `Bearer ${credential.accessToken}` },
+        headers: { ...chatHeaders(credential, device), 'Authorization': `Bearer ${credential.accessToken}` },
         body: JSON.stringify(payload),
         signal,
       })

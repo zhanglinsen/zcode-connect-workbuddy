@@ -5,10 +5,11 @@ import { resolve, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { existsSync, renameSync } from 'node:fs'
-import { randomBytes } from 'node:crypto'
+import { randomBytes, createHash } from 'node:crypto'
 import { RegionCredentialStore, discoverDesktopAccounts } from './auth.ts'
 import { WorkBuddyUpstreamClient } from './upstream.ts'
 import { PooledRegionStore, WorkBuddyPoolStore } from './pool-store.ts'
+import { deviceEnabled, deviceHeadersFor, loadDeviceSalt, setDeviceEnabled } from './device.ts'
 import { createBridge, type Region } from './server.ts'
 import { writeJsonAtomic } from './storage.ts'
 import { packageName, packageVersion } from './version.ts'
@@ -81,6 +82,8 @@ export function usage(program = programName()): string {
     '                        Requires --region cn|global --model ID',
     '  pool                  inspect the local account pool (read-only credits +',
     '                        check-in status). --claim also claims CN daily check-in',
+    '  device                virtual device-id switch: status | on | off (off by',
+    '                        default; ids are locally derived, never a real token)',
     '',
     'The bridge serves one wire protocol only: OpenAI Responses',
     '(<base>/<region>/v1/responses). ZCode registers it as `openai-responses`, and',
@@ -310,6 +313,22 @@ export async function main(): Promise<void> {
     }
     return
   }
+  // 设备指纹（虚拟派生档）开关：只读本机文件，不碰上游。
+  if (command === 'device') {
+    const action = args.positionals[1] ?? 'status'
+    if (action === 'on') await setDeviceEnabled(stateDir, true)
+    else if (action === 'off') await setDeviceEnabled(stateDir, false)
+    else if (action !== 'status') throw new Error(`device: unknown action "${action}" (use status|on|off)`)
+    const enabled = await deviceEnabled(stateDir)
+    const salt = await loadDeviceSalt(stateDir)
+    console.log(JSON.stringify({
+      stateDir,
+      enabled,
+      saltFingerprint: salt === '' ? '(unavailable)' : createHash('sha256').update(salt).digest('hex').slice(0, 8),
+      note: 'virtual derived ids only; never combined with the official device token',
+    }, null, 2))
+    return
+  }
   let config: State
   try {
     config = await state(command === 'serve')
@@ -342,7 +361,7 @@ export async function main(): Promise<void> {
     return body
   }
   if (command === 'serve') {
-    const client = new WorkBuddyUpstreamClient()
+    const client = new WorkBuddyUpstreamClient({ device: credential => deviceHeadersFor(stateDir, credential) })
     const plain = storesFor(stateDir)
     // 账号池默认关（单账号行为不变）；WORKBUDDY_POOL=1 打开发现与换号。
     const poolEnabled = process.env.WORKBUDDY_POOL === '1'

@@ -2,6 +2,32 @@
 
 按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 组织，版本号遵循 [SemVer](https://semver.org/lang/zh-CN/)。
 
+## [2.7.0] - 2026-12-18
+
+**设备指纹（虚拟派生档，默认关）**：每个账号获得稳定互异的"虚拟设备"标识。
+
+### Added
+
+- `src/device-id.ts`（纯计算层）：`deriveDeviceId(uid, purpose, salt)` —— sha256 于
+  `workbuddy-connect/device/v1\0<salt>\0<purpose>\0<uid>` 取前 36 位十六进制。同一
+  uid+盐+用途恒同值；异 uid / 异盐互异（多账号互不共享虚拟设备；两个装机互不可关联）。
+- `src/device.ts`（IO 层）：盐文件 `device-salt.json`（首次生成 32 字节随机值，之后恒定）、
+  开关文件 `device.json`（缺文件 = 关）、`deviceHeadersFor()` 出站头构造。
+- 出站注入点只有 chat 与 billing 两族（chat / probe / credits / 签到），且只在开关打开
+  时携带 `X-Machine-ID` + `X-Session-ID`；refresh 的字节永远不变（"失败即掉登录"的一跳），
+  目录读取不加（元数据读）。**从不发送官方 `X-Device-Token`**——虚拟派生与真 token 叠加
+  等于自证不一致，两者互斥。
+- CLI：`device status | on | off`。默认关；输出只含盐的指纹前 8 位，不输出盐值本身。
+- 删除 `device-salt.json` / `device.json` 即回到"无设备头"状态，不影响登录与凭据。
+- 测试：`tests/device.test.ts`——派生确定性、三轴分离（uid/盐/用途）、格式校验、
+  盐持久化、开关翻转、chat 携带/refresh 不携带/默认不携带。
+
+### 安全口径
+
+- 派生值不含任何物理设备信息；它回答的是"这个账号在这台机器上看起来是哪台虚拟设备"，
+  不是"这台机器真实是谁"。
+- 盐是本机随机值，跨装机不可比；从不写进仓库、从不打进日志、从不发往上游之外的任何地方。
+
 ## [2.6.0] - 2026-12-18
 
 **账号池（核心）+ 自动签到**：本机多个 WorkBuddy 账号可以互相接济，签到不再手动点。
