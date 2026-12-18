@@ -6,7 +6,7 @@
 import { createHash } from 'node:crypto'
 import { stat } from 'node:fs/promises'
 import { homedir, release } from 'node:os'
-import { basename, join } from 'node:path'
+import { basename, join, posix } from 'node:path'
 import { readJsonFile, writeJsonAtomic } from './storage.ts'
 import { unwrapEncryptedFields } from './wbaes.ts'
 
@@ -79,9 +79,9 @@ const FILE_BY_REGION: Readonly<Record<WorkBuddyRegion, string>> = {
   global: 'workbuddy-desktop-ai.info',
 }
 
-function isWsl(): boolean {
-  return process.platform === 'linux'
-    && (process.env.WSL_DISTRO_NAME !== undefined || process.env.WSL_INTEROP !== undefined || release().toLowerCase().includes('microsoft'))
+function isWsl(platform: NodeJS.Platform = process.platform, env: NodeJS.ProcessEnv = process.env): boolean {
+  return platform === 'linux'
+    && (env.WSL_DISTRO_NAME !== undefined || env.WSL_INTEROP !== undefined || release().toLowerCase().includes('microsoft'))
 }
 
 function windowsPathForWsl(value: string | undefined): string | undefined {
@@ -92,20 +92,40 @@ function windowsPathForWsl(value: string | undefined): string | undefined {
   return match === null ? undefined : join('/mnt', match[1]!.toLowerCase(), ...match[2]!.split(/[\\/]+/u))
 }
 
-/** Platform candidates for one login region, ordered Local AppData then Roaming. */
-export function defaultDesktopAuthCandidates(region: WorkBuddyRegion): string[] {
-  const home = homedir()
+export interface DesktopAuthCandidateOptions {
+  platform?: NodeJS.Platform
+  home?: string
+  env?: NodeJS.ProcessEnv
+}
+
+/** Platform candidates for one login region, ordered by probe priority. */
+export function defaultDesktopAuthCandidates(
+  region: WorkBuddyRegion,
+  options: DesktopAuthCandidateOptions = {},
+): string[] {
+  const platform = options.platform ?? process.platform
+  const home = options.home ?? homedir()
+  const env = options.env ?? process.env
   const tail = [...DESKTOP_AUTH_RELATIVE_PATH, FILE_BY_REGION[region]]
-  if (process.platform === 'darwin') return [join(home, 'Library', 'Application Support', ...tail)]
-  if (process.platform === 'win32') {
+  if (platform === 'darwin') {
+    // WorkBuddy 5.13.0 migrated the live auth file to ~/.workbuddy/auth while
+    // leaving the old Application Support copy behind (which freezes after
+    // re-login). Probe the live directory first so a revoked copy is never
+    // chosen over the current login.
+    return [
+      posix.join(home, '.workbuddy', 'auth', FILE_BY_REGION[region]),
+      posix.join(home, 'Library', 'Application Support', ...tail),
+    ]
+  }
+  if (platform === 'win32') {
     return [join(home, 'AppData', 'Local', ...tail), join(home, 'AppData', 'Roaming', ...tail)]
   }
-  if (process.platform !== 'linux') return []
+  if (platform !== 'linux') return []
   const linux = join(home, '.config', ...tail)
-  if (!isWsl()) return [linux]
-  const profile = windowsPathForWsl(process.env.USERPROFILE) ?? join('/mnt/c/Users', basename(home))
-  const local = windowsPathForWsl(process.env.LOCALAPPDATA) ?? join(profile, 'AppData', 'Local')
-  const roaming = windowsPathForWsl(process.env.APPDATA) ?? join(profile, 'AppData', 'Roaming')
+  if (!isWsl(platform, env)) return [linux]
+  const profile = windowsPathForWsl(env.USERPROFILE) ?? join('/mnt/c/Users', basename(home))
+  const local = windowsPathForWsl(env.LOCALAPPDATA) ?? join(profile, 'AppData', 'Local')
+  const roaming = windowsPathForWsl(env.APPDATA) ?? join(profile, 'AppData', 'Roaming')
   return [join(local, ...tail), join(roaming, ...tail), linux]
 }
 

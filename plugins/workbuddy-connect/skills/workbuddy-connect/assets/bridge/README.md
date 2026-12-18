@@ -62,20 +62,20 @@ WorkBuddy 桌面端把模型藏在它自己的登录态后面，客户端拿不�
 
 ## 前置条件
 
-- **Windows 10/11**（一键安装与后台常驻脚本面向 Windows）。
+- **Windows 10/11** 或 **macOS**（Windows 用计划任务一键安装；macOS 用 `scripts/macos/` 的 launchd 脚本，见下）。
 - 已安装并登录 **WorkBuddy 国内版或国际版**（要两边模型就分别登录两边）。
 - 桥接直接跑 TypeScript，需要 **Node.js 22.18 或更新版本**：
   - PATH 里有 `node` 就直接用；
-  - 没有的话，脚本会自动改用 **WorkBuddy 自带的 Node 运行时**
-    （`%USERPROFILE%\.workbuddy\binaries\node\versions\*`），所以大多数已装 WorkBuddy 的机器
-    不需要额外安装；
+  - Windows 上脚本会自动改用 **WorkBuddy 自带的 Node 运行时**
+    （`%USERPROFILE%\.workbuddy\binaries\node\versions\*`）；macOS 上同样会探测
+    `~/.workbuddy/binaries/node/versions/*/bin/node`、`/opt/homebrew/bin/node` 等；
   - 也可以用 `WORKBUDDY_NODE_PATH` 或 `-NodePath` 显式指定。
 - ZCode 已安装。桥接注册后需要**重启 ZCode** 才会看到新的 provider。
 
 ## 方法一：ZCode 插件（推荐）
 
 1. 在 ZCode 里打开 **插件市场 → 添加 → 添加插件市场**，填入本仓库地址：
-   `https://github.com/luoxh8/workbuddy-connect`
+   `https://github.com/zhanglinsen/zcode-connect-workbuddy`
 2. 在 **个人 → workbuddy-connect → workbuddy-connect → 安装**。
 3. 新开一个会话，发送：
 
@@ -109,6 +109,43 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Install.ps1 -Port 
 ```
 
 **安装后请保留项目目录的位置**：Windows 计划任务指向它，移动或删除前先卸载。
+
+### macOS 安装
+
+macOS 上用 `scripts/macos/` 下的两个脚本（launchd LaunchAgent，登录自启 + 退出自恢复）：
+
+```bash
+# 1) 先确认登录状态与解密可用（只读）
+node src/cli.ts accounts
+
+# 2) 安装 launchd 服务并注册 provider（默认自动检测已登录区域）
+bash scripts/macos/install-macos.sh --region auto
+
+# 可选参数
+bash scripts/macos/install-macos.sh --region cn --free-only
+bash scripts/macos/install-macos.sh --port 10108 --no-register
+
+# 卸载（移除 LaunchAgent 与 provider；不动 WorkBuddy 登录文件）
+bash scripts/macos/uninstall-macos.sh --region both
+```
+
+脚本会生成 `~/Library/LaunchAgents/com.workbuddy-connect.bridge.plist`，日志写到
+`~/.workbuddy-connect/bridge.{out,err}.log`，并把这些环境变量写进 plist（launchd 不读 shell 配置）：
+
+| 变量 | 作用 |
+|---|---|
+| `WORKBUDDY_ELECTRON_PATH` | 指定 WorkBuddy 的 Electron 可执行文件（解密需要；未设时自动探测 App bundle）|
+| `WORKBUDDY_CN_AUTH_FILE` / `WORKBUDDY_GLOBAL_AUTH_FILE` | 直接指定登录文件（默认先探 `~/.workbuddy/auth/`）|
+| `WORKBUDDY_NODE_PATH` | 指定 Node（≥ 22.18）|
+
+**macOS 上解密需要 WorkBuddy 的 Electron 可执行文件**：默认自动探测 `/Applications/WorkBuddy.app`
+与 `/Applications/WorkBuddy AI.app`（读取 `Info.plist` 的 `CFBundleIdentifier` 确认身份后取
+`CFBundleExecutable`，该二进制名是 `Electron` 而不是 `WorkBuddy`）。若 App 装在别处或探测失败，
+手动指定：
+
+```bash
+export WORKBUDDY_ELECTRON_PATH="/Applications/WorkBuddy.app/Contents/MacOS/Electron"
+```
 
 ## 方法三：npm
 
@@ -388,8 +425,10 @@ node src/cli.ts status
 再由它以隐藏方式启动 PowerShell 监督进程和 node 子进程。升级后再跑一次安装（或
 `Remove-BridgeTask.ps1` + `Install-BridgeTask.ps1`）即可切到新布局，旧布局的任务会被原地迁移。
 
-**macOS / Linux 能用吗？** Node 核心保留了相应的登录文件探测，但本发布只完成 Windows 验证。
-其他平台可手动跑 `node src/cli.ts serve` 与 `install`，后台服务需自行配置。
+**macOS / Linux 能用吗？** macOS 已支持：`scripts/macos/install-macos.sh` 安装 launchd 服务并注册
+provider，解密会自动探测 App bundle（或 `WORKBUDDY_ELECTRON_PATH` 指定），登录文件先探
+`~/.workbuddy/auth/` 再回落 `~/Library/Application Support/`（见上文「macOS 安装」）。
+Linux 仅保留登录文件探测与手动 `serve` / `install`，未提供后台托管脚本。
 
 ## 卸载
 

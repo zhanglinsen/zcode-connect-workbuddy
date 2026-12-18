@@ -33,6 +33,12 @@ ZCode / Codex → 本机桥接 (127.0.0.1:10108) → 用户自己的 WorkBuddy �
 （PATH → `%USERPROFILE%\.workbuddy\binaries\node` → 常见安装位置）。找不到就停下来让用户装，
 不要自行安装运行时。
 
+**macOS**：用 `bash "$BRIDGE/scripts/macos/install-macos.sh" --region auto` 安装 launchd 服务并注册
+provider（脚本会自己找 Node：PATH → `~/.workbuddy/binaries/node/versions/*/bin/node` → Homebrew）。
+macOS 上 WorkBuddy App bundle 的实际二进制名是 `Electron` 而非 `WorkBuddy`，桥会自动读
+`Info.plist` 探测；探测失败时让用户 `export WORKBUDDY_ELECTRON_PATH=/Applications/WorkBuddy.app/Contents/MacOS/Electron`。
+卸载用 `bash "$BRIDGE/scripts/macos/uninstall-macos.sh"`。
+
 ## 步骤
 
 1. 确认环境与登录状态（只读，不改 WorkBuddy 的文件）：

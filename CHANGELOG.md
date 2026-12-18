@@ -2,6 +2,32 @@
 
 按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 组织，版本号遵循 [SemVer](https://semver.org/lang/zh-CN/)。
 
+## [2.4.0] - 2026-12-18
+
+**macOS 支持**：在另一台 Mac 上也能用同一套桥接接入 WorkBuddy。
+
+### Added
+
+- `src/wbaes.ts` 的 `helperCandidates()` 改为平台感知并注入文件系统探针（可测试）：
+  - **macOS**：自动探测 `/Applications` 与 `~/Applications` 下的 `WorkBuddy.app` / `WorkBuddy AI.app`
+    （读取 `Info.plist` 的 `CFBundleIdentifier` 确认身份后取 `CFBundleExecutable`——该二进制名是
+    `Electron` 而不是 `WorkBuddy`），也支持 App 位于应用目录下一层子目录的情况。
+  - **Windows**：补上 5.12.x 版本化安装的引导器解析——根目录 `WorkBuddy.exe` 是 .NET stub 时，
+    从 `activation.record` 第 4 行或 `versions\*\.versioned-layout-complete.json` 找到
+    `versions\<ver>\WorkBuddy-app.exe` 真本体（跳过 `.` 前缀目录）。
+  - `WORKBUDDY_ELECTRON_PATH` 恒排第一，不被探测覆盖。
+- `src/auth.ts` 的 `defaultDesktopAuthCandidates()`：macOS 先探 `~/.workbuddy/auth/`（5.13+ 迁移后的
+  实时位置），再回落 `~/Library/Application Support/`；支持注入 `platform`/`home`/`env` 以便测试。
+- `scripts/macos/install-macos.sh` / `uninstall-macos.sh`：macOS 的 launchd LaunchAgent 安装/卸载脚本
+  （登录自启、退出自恢复；自动寻找 Node ≥ 22.18；把 `WORKBUDDY_ELECTRON_PATH` 等环境变量写入
+  plist，因为 launchd 不读 shell 配置；健康检查后注册 ZCode provider）。
+- 测试：新增 `tests/wbaes.test.ts`（macOS bundle 发现、非 WorkBuddy bundle 拒绝、Windows stub
+  两条解析路线、env 覆盖优先）与 `tests/auth.test.ts` 的 macOS 路径顺序用例。
+
+### Changed
+
+- 版本号统一到 `2.4.0`（`package.json`、插件清单、`marketplace.json`）。
+
 ## [2.3.1] - 2026-11-12
 
 **上游的"请重新发送"拦截现在会自动重发。** 实测新版上游会间歇性地对本来合法的请求回

@@ -15,10 +15,9 @@
 
 import { createDecipheriv, createHash } from 'node:crypto'
 import { execFile } from 'node:child_process'
-import { access } from 'node:fs/promises'
-import { constants } from 'node:fs'
+import { access, constants, existsSync, readdirSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { posix, win32 } from 'node:path'
 
 /** The helper script: runs inside WorkBuddy's Electron as plain Node. */
 const HELPER_SCRIPT =
@@ -101,22 +100,159 @@ function openField(key: Buffer, envelope: ParsedEnvelope): string | undefined {
   }
 }
 
-/** Candidate app binaries able to run the helper, most specific first. */
-function helperCandidates(): readonly string[] {
-  const fromEnv = process.env['WORKBUDDY_ELECTRON_PATH']?.trim()
-  const explicit = fromEnv === undefined || fromEnv === '' ? [] : [fromEnv]
-  // A scheduled task may start without the user-environment variables this
-  // process would normally inherit, so fall back to the profile-derived
-  // defaults before giving up.
-  const home = homedir()
-  const localAppData = process.env['LOCALAPPDATA'] ?? join(home, 'AppData', 'Local')
-  const programFiles = process.env['ProgramFiles'] ?? 'C:\\Program Files'
-  const discovered: string[] = []
-  discovered.push(`${localAppData}\\Programs\\WorkBuddy\\WorkBuddy.exe`)
-  discovered.push(`${programFiles}\\WorkBuddy\\WorkBuddy.exe`)
-  discovered.push(`${programFiles}\\WorkBuddy AI\\WorkBuddyAI.exe`)
-  discovered.push('C:\\Program Files\\WorkBuddy\\WorkBuddy.exe')
-  return [...explicit, ...discovered]
+/** Filesystem seams so platform discovery is testable on any host. */
+export interface HelperDiscoveryProbe {
+  readonly exists?: (path: string) => boolean
+  readonly readFile?: (path: string) => string | undefined
+  readonly readDir?: (path: string) => readonly string[]
+}
+
+export interface HelperDiscoveryOptions extends HelperDiscoveryProbe {
+  platform?: NodeJS.Platform
+  home?: string
+  env?: NodeJS.ProcessEnv
+}
+
+/** Environment override pointing at the WorkBuddy executable. */
+export const WORKBUDDY_ELECTRON_PATH_ENV = 'WORKBUDDY_ELECTRON_PATH'
+
+/**
+ * Known names of the Real Electron binary inside a Windows versioned install.
+ * The install root's `WorkBuddy.exe` is only a .NET bootstrapper (stub) in
+ * 5.12.x; the real build lives in `versions\<ver>\WorkBuddy-app.exe` and is the
+ * only one whose `loggerGet()` native binding answers.
+ */
+const VERSIONED_EXE_NAMES = ['WorkBuddy-app.exe', 'WorkBuddy.exe', 'WorkBuddyAI.exe'] as const
+
+/** macOS bundle names (domestic first, then international). */
+const MACOS_BUNDLE_NAMES = ['WorkBuddy.app', 'WorkBuddy AI.app'] as const
+
+/** Bundle-identifier prefixes that confirm a discovered bundle is WorkBuddy. */
+const MACOS_BUNDLE_ID_PREFIXES = ['com.tencent.workbuddy', 'com.workbuddy'] as const
+
+function defaultExists(path: string): boolean {
+  try { return existsSync(path) } catch { return false }
+}
+
+function defaultReadFile(path: string): string | undefined {
+  try { return readFileSync(path, 'utf8') } catch { return undefined }
+}
+
+function defaultReadDir(path: string): string[] {
+  try { return readdirSync(path) } catch { return [] }
+}
+
+/** Resolve a Windows candidate that may be the 5.12.x stub to the real Electron build. */
+function resolveWindowsExecutable(
+  executable: string,
+  exists: (path: string) => boolean,
+  readFile: (path: string) => string | undefined,
+  readDir: (path: string) => readonly string[],
+): string {
+  const install = win32.dirname(executable)
+  // A real Electron build sits next to app.asar; anything else is the stub.
+  if (exists(win32.join(install, 'resources', 'app.asar'))) return executable
+  const versionsDir = win32.join(install, 'versions')
+  const names = VERSIONED_EXE_NAMES.map(n => n.toLowerCase())
+  // Route 1: activation.record line 4 is the healthy version.
+  const record = readFile(win32.join(install, 'activation.record'))
+  if (record !== undefined) {
+    const version = record.split(/\r?\n/u)[3]?.trim()
+    if (version !== undefined && /^\d[\w.\-+]*$/u.test(version)) {
+      for (const name of VERSIONED_EXE_NAMES) {
+        const candidate = win32.join(versionsDir, version, name)
+        if (exists(candidate)) return candidate
+      }
+    }
+  }
+  // Route 2: versions\*\.versioned-layout-complete.json carries { version, executable }.
+  for (const entry of readDir(versionsDir)) {
+    if (entry.startsWith('.')) continue
+    const layout = readFile(win32.join(versionsDir, entry, '.versioned-layout-complete.json'))
+    if (layout === undefined) continue
+    try {
+      const parsed = JSON.parse(layout) as { version?: unknown; executable?: unknown }
+      if (typeof parsed.version !== 'string' || typeof parsed.executable !== 'string') continue
+      const base = win32.basename(parsed.executable)
+      if (!names.includes(base.toLowerCase())) continue
+      const candidate = win32.join(versionsDir, parsed.version, base)
+      if (exists(candidate)) return candidate
+    } catch {
+      // Malformed layout file: skip, another route may still answer.
+    }
+  }
+  return executable
+}
+
+/** Executable inside a macOS app bundle, confirmed by CFBundleIdentifier. */
+function macosBundleExecutable(
+  bundle: string,
+  readFile: (path: string) => string | undefined,
+): string | undefined {
+  const plist = readFile(posix.join(bundle, 'Contents', 'Info.plist'))
+  if (plist === undefined) return undefined
+  const identifier = /<key>\s*CFBundleIdentifier\s*<\/key>\s*<string>([^<]*)<\/string>/u.exec(plist)?.[1]?.trim().toLowerCase()
+  if (identifier === undefined || identifier === '') return undefined
+  if (!MACOS_BUNDLE_ID_PREFIXES.some(prefix => identifier === prefix || identifier.startsWith(`${prefix}.`))) return undefined
+  const executable = /<key>\s*CFBundleExecutable\s*<\/key>\s*<string>([^<]*)<\/string>/u.exec(plist)?.[1]?.trim()
+  if (executable === undefined || executable === '' || /[\\/]/u.test(executable)) return undefined
+  return posix.join(bundle, 'Contents', 'MacOS', executable)
+}
+
+/**
+ * Candidate app binaries able to run the helper, most specific first.
+ *
+ * `WORKBUDDY_ELECTRON_PATH` always comes first and is never overridden by
+ * discovery. Platform defaults cover Windows (including the 5.12.x versioned
+ * layout) and macOS (app bundles, confirming the bundle identity before it is
+ * ever executed). Linux only has the env override: no verified default layout.
+ */
+export function helperCandidates(options: HelperDiscoveryOptions = {}): string[] {
+  const platform = options.platform ?? process.platform
+  const home = options.home ?? homedir()
+  const env = options.env ?? process.env
+  const exists = options.exists ?? defaultExists
+  const readFile = options.readFile ?? defaultReadFile
+  const readDir = options.readDir ?? defaultReadDir
+  const out: string[] = []
+  const explicit = env[WORKBUDDY_ELECTRON_PATH_ENV]?.trim()
+  if (explicit !== undefined && explicit !== '') out.push(explicit)
+
+  if (platform === 'win32') {
+    const local = env['LOCALAPPDATA']?.trim() || win32.join(home, 'AppData', 'Local')
+    const programFiles = env['ProgramFiles']?.trim() || 'C:\\Program Files'
+    const programFilesX86 = env['ProgramFiles(x86)']?.trim()
+    const bases = [local, programFiles, programFilesX86].filter((v): v is string => v !== undefined && v !== '')
+    const subdirectories = [['Programs', 'WorkBuddy'], ['Programs', 'WorkBuddy AI'], ['WorkBuddy'], ['WorkBuddy AI']]
+    const names = ['WorkBuddy.exe', 'WorkBuddyAI.exe']
+    for (const base of bases) {
+      for (const sub of subdirectories) {
+        for (const name of names) {
+          const candidate = win32.join(base, ...sub, name)
+          if (!exists(candidate)) continue
+          const resolved = resolveWindowsExecutable(candidate, exists, readFile, readDir)
+          if (!out.includes(resolved)) out.push(resolved)
+        }
+      }
+    }
+  } else if (platform === 'darwin') {
+    const applications = ['/Applications', posix.join(home, 'Applications')]
+    const bundles: string[] = []
+    for (const dir of applications) {
+      for (const name of MACOS_BUNDLE_NAMES) bundles.push(posix.join(dir, name))
+    }
+    // The app may be filed one level below an applications directory.
+    for (const dir of applications) {
+      for (const entry of readDir(dir)) {
+        for (const name of MACOS_BUNDLE_NAMES) bundles.push(posix.join(dir, entry, name))
+      }
+    }
+    for (const bundle of bundles) {
+      const executable = macosBundleExecutable(bundle, readFile)
+      if (executable !== undefined && exists(executable)) out.push(executable)
+    }
+  }
+  return [...new Set(out)]
 }
 
 async function spawnHelper(binary: string): Promise<string | undefined> {

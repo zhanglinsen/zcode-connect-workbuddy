@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import test from 'node:test'
-import { parseWorkBuddyAuth, RegionCredentialStore } from '../src/auth.ts'
+import { defaultDesktopAuthCandidates, parseWorkBuddyAuth, RegionCredentialStore } from '../src/auth.ts'
 
 function desktop(uid: string, domain: string, expiresAt = Date.now() + 3_600_000, enterpriseId?: string): string {
   return JSON.stringify({ auth: { accessToken: `access-${uid}`, refreshToken: `refresh-${uid}`, expiresAt, domain }, account: { uid, ...(enterpriseId === undefined ? {} : { enterpriseId }) } })
@@ -125,6 +125,14 @@ test('logout during refresh rejects and never returns the stale credential', asy
     await assert.rejects(() => pending, /no matching signed-in desktop account/)
     await assert.rejects(() => readFile(store.cacheFile(), 'utf8'), { code: 'ENOENT' })
   } finally { await rm(f.root, { recursive: true, force: true }) }
+})
+
+test('macOS probes the live ~/.workbuddy/auth directory before the legacy Application Support copy', () => {
+  const out = defaultDesktopAuthCandidates('cn', { platform: 'darwin', home: '/Users/u', env: {} })
+  assert.equal(out[0], '/Users/u/.workbuddy/auth/workbuddy-desktop.info')
+  assert.ok(out.some(p => p.includes('Library/Application Support')), 'legacy copy stays as fallback')
+  const global = defaultDesktopAuthCandidates('global', { platform: 'darwin', home: '/Users/u', env: {} })
+  assert.equal(global[0], '/Users/u/.workbuddy/auth/workbuddy-desktop-ai.info')
 })
 
 test('status returns account state without access or refresh tokens', async () => {
