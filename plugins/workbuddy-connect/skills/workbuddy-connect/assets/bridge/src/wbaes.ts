@@ -15,7 +15,11 @@
 
 import { createDecipheriv, createHash } from 'node:crypto'
 import { execFile } from 'node:child_process'
-import { access, constants, existsSync, readdirSync, readFileSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync } from 'node:fs'
+// `access` 在这里是 await 的：必须取 promises 版。node:fs 的回调版被 await 时
+// 会同步抛 ERR_INVALID_ARG_TYPE（"cb" must be function），让 protectorKeyFor
+// 静默跳过所有候选、解封永远失败且不留任何痕迹（v2.4.0 引入的真实事故）。
+import { access, constants } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { posix, win32 } from 'node:path'
 

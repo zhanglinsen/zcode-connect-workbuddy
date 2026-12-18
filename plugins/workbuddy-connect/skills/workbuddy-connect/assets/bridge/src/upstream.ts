@@ -7,6 +7,7 @@
  * @module dsh-workbuddy-connect/upstream
  */
 
+import { randomUUID } from 'node:crypto'
 import type { WorkBuddyCredential } from './auth.ts'
 import type { ProbeAttempt } from './probe.ts'
 import { PROBE_MAX_TOKENS, PROBE_PROMPT } from './probe.ts'
@@ -114,6 +115,36 @@ const CN_BILLING_BASE = 'https://www.codebuddy.cn'
 const GLOBAL_BASE = 'https://www.workbuddy.ai'
 
 const CLIENT_UA = 'CLI/2.63.2 CodeBuddy/2.63.2'
+
+/**
+ * User-Agent channels the WorkBuddy clients use, one per upstream "listener".
+ *
+ * The upstream routes by `User-Agent`, not by token: `/v3/config` answers a
+ * DIFFERENT product document per channel (measured upstream 2026-10/11), so the
+ * channel a read uses decides WHICH roster comes back:
+ *
+ *   | channel          | User-Agent      | `/v3/config` answer               |
+ *   |------------------|-----------------|-----------------------------------|
+ *   | app product read | `PRODUCT_UA`    | app roster + promotions + tiers   |
+ *   | desktop channel  | `APP_CHANNEL_UA`| desktop-only rows (`hy4free`, …)  |
+ *   | CLI channel      | `CATALOG_CLI_UA`| CLI-only rows (`fast-model`, …)   |
+ *
+ * Chat keeps `CLIENT_UA` — that is the channel whose prices are settled and the
+ * one this plugin's chat path has been verified on; only the catalog reads move
+ * to the other channels.
+ */
+const PRODUCT_UA = 'WorkBuddy/5.8.3 WorkBuddy/5.8.3 CLI/2.161.0'
+const APP_CHANNEL_UA = 'WorkBuddy/5.8.3'
+const CATALOG_CLI_UA = 'CLI/2.63.2 CodeBuddy/2.63.2'
+/** The app version inside `PRODUCT_UA`, for headers that need it alone. */
+const APP_VERSION = PRODUCT_UA.match(/WorkBuddy\/([^\s]+)/u)?.[1] ?? '5.8.3'
+
+/** The modern product-config document both gateways serve, per client channel. */
+const CATALOG_CONFIG_PATH = '/v3/config'
+/** Legacy personal-model directories, the pre-`/v3/config` shape (fallbacks). */
+const LEGACY_V2_MODELS_PATH = '/v2/enterprises/personal/models'
+const CN_CONSOLE_MODELS_PATH = '/console/enterprises/personal/models'
+
 const JSON_TIMEOUT_MS = 30_000
 const ERROR_BODY_LIMIT = 4096
 
@@ -263,6 +294,37 @@ function originReferer(credential: WorkBuddyCredential): string {
   return regionOf(credential.domain) === 'global' ? GLOBAL_BASE : CN_BILLING_BASE
 }
 
+/** Language the signed-in account's region speaks, for the Accept-Language header. */
+function acceptLanguageOf(credential: WorkBuddyCredential): string {
+  return regionOf(credential.domain) === 'global' ? 'en-US' : 'zh-CN'
+}
+
+/**
+ * Account identity headers for the catalog reads.
+ *
+ * `/v3/config` answers PER ACCOUNT, and the account is named by the request:
+ * the official client stamps `X-User-Id` + `X-Enterprise-Id` + `X-Tenant-Id`
+ * (+ `X-Domain`) on the config read too, so an enterprise account is answered
+ * as the signed-in member. Reading the directory with a bearer token alone is a
+ * DIFFERENT question — the gateway then answers the personal roster, which
+ * lists none of the enterprise-only rows.
+ *
+ * The headers travel TOGETHER or not at all: an enterprise id without a user id
+ * is measured upstream to yield a `cli` agent with NO models, i.e. an empty
+ * roster — worse than sending neither. The gate therefore lives on `uid`, not
+ * on each field separately.
+ */
+export function catalogIdentityHeaders(credential: WorkBuddyCredential): Record<string, string> {
+  const hasUser = credential.uid !== ''
+  return {
+    ...hasUser ? { 'X-User-Id': credential.uid } : {},
+    ...hasUser && credential.enterpriseId !== undefined && credential.enterpriseId !== ''
+      ? { 'X-Enterprise-Id': credential.enterpriseId, 'X-Tenant-Id': credential.enterpriseId }
+      : {},
+    ...credential.domain === '' ? {} : { 'X-Domain': credential.domain },
+  }
+}
+
 /** Headers every upstream request shares. */
 function commonHeaders(credential: WorkBuddyCredential): Record<string, string> {
   return {
@@ -286,8 +348,26 @@ function chatHeaders(credential: WorkBuddyCredential): Record<string, string> {
       : { 'X-Enterprise-Id': credential.enterpriseId },
     ...credential.domain === '' ? { 'X-No-Department-Info': '1' } : { 'X-Domain': credential.domain },
     'X-Product': 'SaaS',
+    // 会话身份三连：国际网关在 11128 之外的第二道闸（上游 issue #66）——缺了
+    // 直接答 "conversation id missing"。官方客户端每次请求现生成一组 id，
+    // 这里同样每次现生成（连字符 v4 实测可过）。
+    ...conversationHeaders(),
   }
+  // 风控闸门头：官方客户端的 chat 请求都带（上游实测，来源 B 的 D1/D5）。
+  // 刻意不放进 `commonHeaders`——refresh 也用它，而 refresh 是整条链路里唯一
+  // "失败就等于掉登录"的一跳，它的字节不跟随 chat 的对齐变化。
+  headers['X-CodeBuddy-Request'] = '1'
+  headers['Accept-Language'] = acceptLanguageOf(credential)
   return headers
+}
+
+/** Fresh per-request conversation identity, as the official client sends. */
+function conversationHeaders(): Record<string, string> {
+  return {
+    'X-Conversation-ID': randomUUID(),
+    'X-Conversation-Request-ID': randomUUID(),
+    'X-Conversation-Message-ID': randomUUID(),
+  }
 }
 
 /** Refresh-endpoint headers; X-Refresh-Token appears here and nowhere else. */
@@ -309,6 +389,17 @@ function billingHeaders(credential: WorkBuddyCredential): Record<string, string>
     'Authorization': `Bearer ${credential.accessToken}`,
     'Accept': 'application/json',
     'Content-Type': 'application/json',
+    // 一个 token 在同一分钟里发出两种客户端（chat 声称 CLI、billing 裸奔）会被
+    // 静态规则挑出来，而 billing 恰好是签到这类写操作所在的域。补齐的四类各有
+    // 参照：UA 用单段 app 形态（billing 域官方不带 CLI 段）、Origin/Referer/
+    // X-Requested-With 是官方全路径公共头、X-CodeBuddy-Request + Accept-Language
+    // 是官方 billing 域单独注入的闸门头。
+    'User-Agent': APP_CHANNEL_UA,
+    'X-Requested-With': 'XMLHttpRequest',
+    'X-CodeBuddy-Request': '1',
+    'Accept-Language': acceptLanguageOf(credential),
+    'Origin': originReferer(credential),
+    'Referer': `${originReferer(credential)}/`,
   }
   if (credential.uid !== '') headers['X-User-Id'] = credential.uid
   if (credential.enterpriseId !== undefined && credential.enterpriseId !== '') {
@@ -434,6 +525,78 @@ function envelopeError(status: number, envelope: Envelope): Error {
  * Upstream HTTP client. One instance serves the whole plugin; requests take
  * the credential explicitly so token refreshes apply on the next call.
  */
+/**
+ * Parse a catalog document into the plugin's model rows, `cli` agent only.
+ *
+ * Both the modern `/v3/config` document and the legacy personal-model endpoints
+ * publish the same `{ models, agents }` shape, so one parser serves every read
+ * path; only the `User-Agent` (and thus which roster the gateway answers with)
+ * differs between them. Throws when the document lists no `cli` agent models or
+ * resolves to nothing usable — a caller that wants fail-soft behavior catches
+ * it and degrades to the next read, never to an empty region.
+ */
+export function parseCatalogDocument(data: Record<string, unknown>): readonly WorkBuddyUpstreamModel[] {
+  const rawModels = Array.isArray(data['models']) ? data['models'] : []
+  const agents = Array.isArray(data['agents']) ? data['agents'] : []
+  let cliIds: readonly string[] | undefined
+  for (const agent of agents) {
+    if (typeof agent === 'object' && agent !== null) {
+      const wrapped = agent as Record<string, unknown>
+      if (wrapped['name'] === 'cli' && Array.isArray(wrapped['models'])) {
+        cliIds = wrapped['models'].filter((id): id is string => typeof id === 'string')
+        break
+      }
+    }
+  }
+  if (cliIds === undefined || cliIds.length === 0) {
+    throw new Error('workbuddy model catalog lists no cli agent models')
+  }
+  const byId = new Map<string, WorkBuddyUpstreamModel>()
+  for (const model of rawModels) {
+    if (typeof model !== 'object' || model === null) continue
+    const wrapped = model as Record<string, unknown>
+    const id = typeof wrapped['id'] === 'string' ? wrapped['id'] : ''
+    if (id === '' || wrapped['disabled'] === true) continue
+    const input = typeof wrapped['maxInputTokens'] === 'number' ? wrapped['maxInputTokens'] : 0
+    const output = typeof wrapped['maxOutputTokens'] === 'number' ? wrapped['maxOutputTokens'] : 0
+    if (input <= 0 || output <= 0) continue
+    byId.set(id, {
+      id,
+      name: typeof wrapped['name'] === 'string' && wrapped['name'] !== '' ? wrapped['name'] : id,
+      contextWindow: input,
+      maxTokens: output,
+      supportsImages: wrapped['supportsImages'] === true && wrapped['disabledMultimodal'] !== true,
+      ...resolveUpstreamReasoning(wrapped),
+      ...resolveUpstreamBilling(wrapped),
+    })
+  }
+  const models = cliIds
+    .map(id => byId.get(id))
+    .filter((model): model is WorkBuddyUpstreamModel => model !== undefined)
+  if (models.length === 0) throw new Error('workbuddy model catalog resolved to an empty list')
+  return models
+}
+
+/**
+ * Merge two rosters read through DIFFERENT client channels of the same
+ * endpoint: `primary` wins on id collisions (its prices are the settled ones —
+ * the plugin chats as the CLI agent), rows only `secondary` carries are
+ * appended so desktop-only models keep working.
+ */
+export function mergeModelRosters(
+  primary: readonly WorkBuddyUpstreamModel[],
+  secondary: readonly WorkBuddyUpstreamModel[],
+): WorkBuddyUpstreamModel[] {
+  const seen = new Set(primary.map(model => model.id))
+  const merged = [...primary]
+  for (const model of secondary) {
+    if (seen.has(model.id)) continue
+    seen.add(model.id)
+    merged.push(model)
+  }
+  return merged
+}
+
 export class WorkBuddyUpstreamClient {
   /** POST the chat endpoint; a successful answer is the raw SSE response. */
   async chatStream(
@@ -485,11 +648,100 @@ export class WorkBuddyUpstreamClient {
 
   /** GET the personal model catalog and keep the `cli` agent's models only. */
   async fetchModels(credential: WorkBuddyCredential): Promise<readonly WorkBuddyUpstreamModel[]> {
-    // WorkBuddy AI 5.5.2 uses /v2 here; CN still uses /console.
-    const modelPath = regionOf(credential.domain) === 'global'
-      ? '/v2/enterprises/personal/models'
-      : '/console/enterprises/personal/models'
-    const response = await fetch(`${chatBase(credential)}${modelPath}`, {
+    if (regionOf(credential.domain) === 'global') {
+      // 国际区：/v3/config 按客户端渠道作答，CLI 渠道与 app 渠道的名册互不为
+      // 超集（上游实测：`fast-model` 等只在 CLI 渠道、`hy4free` 等只在 app 渠道），
+      // 所以各读一次再按 id 合并；任一渠道失败即单边降级，两边都失败才落到旧
+      // /v2 目录——降级不会把区域打空。
+      let cliRoster: readonly WorkBuddyUpstreamModel[] | undefined
+      let appRoster: readonly WorkBuddyUpstreamModel[] | undefined
+      try {
+        cliRoster = await this.readCatalog(credential, CATALOG_CONFIG_PATH, CATALOG_CLI_UA, 'global')
+      } catch {
+        cliRoster = undefined
+      }
+      try {
+        appRoster = await this.readCatalog(credential, CATALOG_CONFIG_PATH, APP_CHANNEL_UA, 'global')
+      } catch {
+        appRoster = undefined
+      }
+      if (cliRoster !== undefined && appRoster !== undefined) return mergeModelRosters(cliRoster, appRoster)
+      // CLI 渠道的名册正是 chat 结算用的那份价格表，单独可用时优先保留。
+      if (cliRoster !== undefined) return cliRoster
+      if (appRoster !== undefined) return appRoster
+      return await this.readLegacyModels(credential, LEGACY_V2_MODELS_PATH)
+    }
+    // 国内区：先以 app 身份读 /v3/config（官方客户端自己消费的文档，名册最全），
+    // 逐步降级到 /v2、再降级到 /console——最后一级是本插件一直实测在跑的旧形状。
+    const attempts: readonly Array<() => Promise<readonly WorkBuddyUpstreamModel[]>> = [
+      () => this.readCatalog(credential, CATALOG_CONFIG_PATH, PRODUCT_UA, 'cn'),
+      () => this.readCatalog(credential, LEGACY_V2_MODELS_PATH, PRODUCT_UA, 'cn'),
+      () => this.readLegacyModels(credential, CN_CONSOLE_MODELS_PATH),
+    ]
+    let lastError: unknown = new Error('workbuddy model catalog unavailable')
+    for (const attempt of attempts) {
+      try {
+        return await attempt()
+      } catch (error: unknown) {
+        lastError = error
+      }
+    }
+    throw lastError
+  }
+
+  /**
+   * Read one catalog document as a named client channel. The header shape
+   * follows what the official client sends per region on `/v3/config`: the CN
+   * gateway sees Origin/Referer + `PRODUCT_UA`, the global gateway sees
+   * `X-Product`/`X-Requested-With` + the per-channel UA. Account identity
+   * headers ride along on both — `/v3/config` answers PER ACCOUNT, and an
+   * enterprise credential read with a bearer token alone is answered the
+   * personal roster instead of the member roster.
+   */
+  private async readCatalog(
+    credential: WorkBuddyCredential,
+    path: string,
+    userAgent: string,
+    variant: 'cn' | 'global',
+  ): Promise<readonly WorkBuddyUpstreamModel[]> {
+    const headers = variant === 'global'
+      ? {
+        'Authorization': `Bearer ${credential.accessToken}`,
+        'Accept': 'application/json',
+        ...catalogIdentityHeaders(credential),
+        'X-Product': 'SaaS',
+        'X-Requested-With': 'XMLHttpRequest',
+        'Connection': 'close',
+        'User-Agent': userAgent,
+      }
+      : {
+        'Authorization': `Bearer ${credential.accessToken}`,
+        'Accept': 'application/json',
+        'Origin': originReferer(credential),
+        'Referer': `${originReferer(credential)}/`,
+        'User-Agent': userAgent,
+        ...catalogIdentityHeaders(credential),
+      }
+    const response = await fetch(`${chatBase(credential)}${path}`, {
+      headers,
+      signal: AbortSignal.timeout(JSON_TIMEOUT_MS),
+    })
+    const envelope = await readEnvelope(response)
+    if (!response.ok || envelope.code !== 0) throw envelopeError(response.status, envelope)
+    const data = typeof envelope.data === 'object' && envelope.data !== null
+      ? envelope.data as Record<string, unknown>
+      : {}
+    return parseCatalogDocument(data)
+  }
+
+  /**
+   * Read the legacy personal-model directory — the exact byte shape this
+   * plugin has shipped and verified on both regions (bearer + Origin/Referer +
+   * `CLIENT_UA`, no identity headers). It is the last-resort fallback when the
+   * modern `/v3/config` reads are refused, so it deliberately stays unchanged.
+   */
+  private async readLegacyModels(credential: WorkBuddyCredential, path: string): Promise<readonly WorkBuddyUpstreamModel[]> {
+    const response = await fetch(`${chatBase(credential)}${path}`, {
       headers: {
         'Authorization': `Bearer ${credential.accessToken}`,
         'Accept': 'application/json',
@@ -504,45 +756,7 @@ export class WorkBuddyUpstreamClient {
     const data = typeof envelope.data === 'object' && envelope.data !== null
       ? envelope.data as Record<string, unknown>
       : {}
-    const rawModels = Array.isArray(data['models']) ? data['models'] : []
-    const agents = Array.isArray(data['agents']) ? data['agents'] : []
-    let cliIds: readonly string[] | undefined
-    for (const agent of agents) {
-      if (typeof agent === 'object' && agent !== null) {
-        const wrapped = agent as Record<string, unknown>
-        if (wrapped['name'] === 'cli' && Array.isArray(wrapped['models'])) {
-          cliIds = wrapped['models'].filter((id): id is string => typeof id === 'string')
-          break
-        }
-      }
-    }
-    if (cliIds === undefined || cliIds.length === 0) {
-      throw new Error('workbuddy model catalog lists no cli agent models')
-    }
-    const byId = new Map<string, WorkBuddyUpstreamModel>()
-    for (const model of rawModels) {
-      if (typeof model !== 'object' || model === null) continue
-      const wrapped = model as Record<string, unknown>
-      const id = typeof wrapped['id'] === 'string' ? wrapped['id'] : ''
-      if (id === '' || wrapped['disabled'] === true) continue
-      const input = typeof wrapped['maxInputTokens'] === 'number' ? wrapped['maxInputTokens'] : 0
-      const output = typeof wrapped['maxOutputTokens'] === 'number' ? wrapped['maxOutputTokens'] : 0
-      if (input <= 0 || output <= 0) continue
-      byId.set(id, {
-        id,
-        name: typeof wrapped['name'] === 'string' && wrapped['name'] !== '' ? wrapped['name'] : id,
-        contextWindow: input,
-        maxTokens: output,
-        supportsImages: wrapped['supportsImages'] === true && wrapped['disabledMultimodal'] !== true,
-        ...resolveUpstreamReasoning(wrapped),
-        ...resolveUpstreamBilling(wrapped),
-      })
-    }
-    const models = cliIds
-      .map(id => byId.get(id))
-      .filter((model): model is WorkBuddyUpstreamModel => model !== undefined)
-    if (models.length === 0) throw new Error('workbuddy model catalog resolved to an empty list')
-    return models
+    return parseCatalogDocument(data)
   }
 
   /** POST the billing endpoint for the aggregated remaining credit. */

@@ -2,6 +2,39 @@
 
 按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 组织，版本号遵循 [SemVer](https://semver.org/lang/zh-CN/)。
 
+## [2.5.0] - 2026-12-18
+
+**global 国际版支持**：目录读取走官方客户端自己的 `/v3/config` 文档，聊天与账单头对齐官方客户端形态。
+
+### Added
+
+- `src/upstream.ts` 新增官方客户端的三个 UA 通道常量：`PRODUCT_UA`（app 产品读取）、
+  `APP_CHANNEL_UA`（桌面渠道）、`CATALOG_CLI_UA`（CLI 渠道；聊天仍用 `CLIENT_UA`——
+  那是积分结算用的通道）。上游 `/v3/config` 按 `User-Agent` 分渠道作答，两份名册
+  互不为超集（`fast-model` 等只在 CLI 渠道，`hy4free` 等只在 app 渠道）。
+- `fetchModels` 重写：
+  - **global**：以 `CATALOG_CLI_UA` 与 `APP_CHANNEL_UA` 各读一次 `/v3/config`，
+    按 id 合并（CLI 名册在前——它的价格才是结算价），任一渠道失败即单边降级，
+    两边都失败才落到旧 `/v2` 目录。真机实测 40 个模型（含两侧独有行）。
+  - **CN**：先以 `PRODUCT_UA` 读 `/v3/config`（带账号身份头，`/v3/config` 按账号作答），
+    逐级降级 `/v2`、再降级 `/console`（最后一级是逐字节验证过的旧形状，刻意不变）。
+- `catalogIdentityHeaders()`：目录读取的账号身份三连（X-User-Id / X-Enterprise-Id+
+  X-Tenant-Id / X-Domain），同进同退——企业 id 不带 user id 实测会答出空 `cli` 名册。
+- `billingHeaders` 补齐官方客户端形态：`User-Agent`（单段 app 形态）、`Origin`/`Referer`/
+  `X-Requested-With`、`X-CodeBuddy-Request`、`Accept-Language`（按区 zh-CN / en-US）。
+- 聊天头对齐：`X-CodeBuddy-Request` + `Accept-Language`（闸门头，refresh 不跟随）；
+  会话身份三连 `X-Conversation-ID` / `X-Conversation-Request-ID` / `X-Conversation-Message-ID`
+  每次现生成（国际网关第二道闸，缺了答 11128 conversation id missing）。
+- `mergeModelRosters` / `parseCatalogDocument` 导出为纯函数并配单测；
+  global 双通道读取与降级链、CN 降级链、聊天/刷新头分离均有测试覆盖。
+
+### Fixed
+
+- **`src/wbaes.ts` 关键事故**：`access` 误从 `node:fs`（回调版）导入后被 `await`，
+  同步抛 `ERR_INVALID_ARG_TYPE`，`protectorKeyFor` 因此静默跳过所有 helper 候选、
+  加密凭据解封永远失败且不留痕迹（v2.4.0 引入）。改为 `node:fs/promises` 版，
+  并新增源码级回归测试。真机验证：两区桌面文件解封恢复 `true`。
+
 ## [2.4.0] - 2026-12-18
 
 **macOS 支持**：在另一台 Mac 上也能用同一套桥接接入 WorkBuddy。

@@ -1,17 +1,237 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { WorkBuddyUpstreamClient } from '../src/upstream.ts'
+import { WorkBuddyUpstreamClient, mergeModelRosters, parseCatalogDocument } from '../src/upstream.ts'
 
-test('CN and global model discovery use their respective real client paths', async () => {
+const credential = (domain: string) => ({
+  domain,
+  accessToken: 'fixture',
+  uid: 'u-1',
+  enterpriseId: 'e-9',
+  expiresAtMs: 1,
+  refreshToken: '',
+  source: 'desktop' as const,
+})
+
+const catalogBody = (modelIds: readonly string[]) => ({
+  code: 0,
+  data: {
+    models: modelIds.map(id => ({ id, maxInputTokens: 100, maxOutputTokens: 10 })),
+    agents: [{ name: 'cli', models: modelIds }],
+  },
+})
+
+interface CapturedCall {
+  url: string
+  init: RequestInit
+  respondWith: () => Response
+}
+
+/** Swap global fetch for a scripted responder and record every call. */
+function interceptFetch(respond: (call: { url: string; init: RequestInit }) => Response): {
+  calls: CapturedCall[]
+  restore: () => void
+} {
+  const calls: CapturedCall[] = []
   const original = globalThis.fetch
-  const urls: string[] = []
-  globalThis.fetch = (async (url: any) => {
-    urls.push(String(url))
-    return Response.json({ code: 0, data: { models: [{ id: 'test', maxInputTokens: 100, maxOutputTokens: 10 }], agents: [{ name: 'cli', models: ['test'] }] } })
+  globalThis.fetch = (async (url: any, init: any) => {
+    const call: CapturedCall = {
+      url: String(url),
+      init: init ?? {},
+      respondWith: () => respond({ url: String(url), init: init ?? {} }),
+    }
+    calls.push(call)
+    return call.respondWith()
   }) as typeof fetch
+  return { calls, restore: () => { globalThis.fetch = original } }
+}
+
+const headerOf = (init: RequestInit, name: string): string => {
+  const headers = new Headers(init.headers as HeadersInit)
+  return headers.get(name) ?? ''
+}
+
+test('CN model discovery reads /v3/config as the app and keeps the verified /console fallback last', async () => {
+  const { calls, restore } = interceptFetch(({ url }) => Response.json(catalogBody(['test'])))
   try {
     const client = new WorkBuddyUpstreamClient()
-    for (const domain of ['www.codebuddy.cn', 'www.workbuddy.ai']) await client.fetchModels({ domain, accessToken: 'fixture', uid: 'fixture', expiresAtMs: 1, refreshToken: '', source: 'desktop' })
-    assert.deepEqual(urls, ['https://copilot.tencent.com/console/enterprises/personal/models', 'https://www.workbuddy.ai/v2/enterprises/personal/models'])
-  } finally { globalThis.fetch = original }
+    const models = await client.fetchModels(credential('www.codebuddy.cn'))
+    assert.deepEqual(calls.map(call => call.url), ['https://copilot.tencent.com/v3/config'])
+    // app 渠道身份 + 账号身份头一起走
+    assert.equal(headerOf(calls[0].init, 'User-Agent'), 'WorkBuddy/5.8.3 WorkBuddy/5.8.3 CLI/2.161.0')
+    assert.equal(headerOf(calls[0].init, 'X-User-Id'), 'u-1')
+    assert.equal(headerOf(calls[0].init, 'X-Enterprise-Id'), 'e-9')
+    assert.equal(headerOf(calls[0].init, 'X-Tenant-Id'), 'e-9')
+    assert.equal(headerOf(calls[0].init, 'X-Domain'), 'www.codebuddy.cn')
+    assert.deepEqual(models.map(model => model.id), ['test'])
+  } finally { restore() }
 })
+
+test('CN discovery degrades /v3/config -> /v2 -> /console, keeping the verified shape last', async () => {
+  const { calls, restore } = interceptFetch(({ url }) => {
+    if (String(url).endsWith('/v3/config')) return Response.json({ code: 403, msg: 'forbidden' })
+    return Response.json(catalogBody(['legacy']))
+  })
+  try {
+    const client = new WorkBuddyUpstreamClient()
+    const models = await client.fetchModels(credential('www.codebuddy.cn'))
+    assert.deepEqual(calls.map(call => call.url), [
+      'https://copilot.tencent.com/v3/config',
+      'https://copilot.tencent.com/v2/enterprises/personal/models',
+    ])
+    assert.deepEqual(models.map(model => model.id), ['legacy'])
+  } finally { restore() }
+})
+
+test('CN discovery reaches the legacy /console document only when both modern paths fail', async () => {
+  const { calls, restore } = interceptFetch(({ url }) => {
+    if (!String(url).endsWith('/console/enterprises/personal/models')) {
+      return Response.json({ code: 500, msg: 'boom' })
+    }
+    return Response.json(catalogBody(['console']))
+  })
+  try {
+    const client = new WorkBuddyUpstreamClient()
+    const models = await client.fetchModels(credential('www.codebuddy.cn'))
+    assert.deepEqual(calls.map(call => call.url), [
+      'https://copilot.tencent.com/v3/config',
+      'https://copilot.tencent.com/v2/enterprises/personal/models',
+      'https://copilot.tencent.com/console/enterprises/personal/models',
+    ])
+    assert.deepEqual(models.map(model => model.id), ['console'])
+    // 最后一级是逐字节验证过的旧形状：CLIENT_UA、不带账号身份头
+    const last = calls[2]
+    assert.equal(headerOf(last.init, 'User-Agent'), 'CLI/2.63.2 CodeBuddy/2.63.2')
+    assert.equal(headerOf(last.init, 'X-User-Id'), '')
+  } finally { restore() }
+})
+
+test('global discovery reads /v3/config per client channel and merges the two rosters', async () => {
+  const { calls, restore } = interceptFetch(({ init }) => {
+    const ua = headerOf(init, 'User-Agent')
+    return Response.json(catalogBody(ua === 'WorkBuddy/5.8.3' ? ['app-only'] : ['cli-only']))
+  })
+  try {
+    const client = new WorkBuddyUpstreamClient()
+    const models = await client.fetchModels(credential('www.workbuddy.ai'))
+    assert.deepEqual(calls.map(call => call.url), [
+      'https://www.workbuddy.ai/v3/config',
+      'https://www.workbuddy.ai/v3/config',
+    ])
+    // 先 CLI 渠道后 app 渠道；app 渠道带 X-Product/X-Requested-With
+    assert.equal(headerOf(calls[0].init, 'User-Agent'), 'CLI/2.63.2 CodeBuddy/2.63.2')
+    assert.equal(headerOf(calls[1].init, 'User-Agent'), 'WorkBuddy/5.8.3')
+    assert.equal(headerOf(calls[1].init, 'X-Product'), 'SaaS')
+    assert.equal(headerOf(calls[1].init, 'X-Requested-With'), 'XMLHttpRequest')
+    // CLI 名册在前（结算价格以它为准），app 独有的行追加在后
+    assert.deepEqual(models.map(model => model.id), ['cli-only', 'app-only'])
+  } finally { restore() }
+})
+
+test('global discovery degrades to the surviving channel and finally to the legacy /v2 directory', async () => {
+  const { calls, restore } = interceptFetch(({ url, init }) => {
+    // CLI 渠道被网关拒 → app 渠道单独成册，不落到 legacy
+    if (String(url).endsWith('/v3/config') && headerOf(init, 'User-Agent') === 'CLI/2.63.2 CodeBuddy/2.63.2') {
+      return new Response('gateway error', { status: 502 })
+    }
+    return Response.json(catalogBody(['app-only']))
+  })
+  try {
+    const client = new WorkBuddyUpstreamClient()
+    const models = await client.fetchModels(credential('www.workbuddy.ai'))
+    assert.deepEqual(models.map(model => model.id), ['app-only'])
+    assert.equal(calls.length, 2)
+  } finally { restore() }
+
+  const second = interceptFetch(({ url }) => {
+    if (String(url).endsWith('/v2/enterprises/personal/models')) return Response.json(catalogBody(['legacy']))
+    return new Response('down', { status: 502 })
+  })
+  try {
+    const client = new WorkBuddyUpstreamClient()
+    const models = await client.fetchModels(credential('www.workbuddy.ai'))
+    assert.deepEqual(second.calls.map(call => call.url), [
+      'https://www.workbuddy.ai/v3/config',
+      'https://www.workbuddy.ai/v3/config',
+      'https://www.workbuddy.ai/v2/enterprises/personal/models',
+    ])
+    assert.deepEqual(models.map(model => model.id), ['legacy'])
+  } finally { second.restore() }
+})
+
+test('mergeModelRosters keeps primary rows and appends secondary-only rows', () => {
+  const primary = [model('a', 'x0.10'), model('b', 'x0.03')]
+  const secondary = [model('b', 'x0.99'), model('c', 'x0.11')]
+  const merged = mergeModelRosters(primary, secondary)
+  assert.deepEqual(merged.map(m => m.id), ['a', 'b', 'c'])
+  // 价格冲突时以 primary（CLI 渠道）为准
+  assert.equal(merged.find(m => m.id === 'b')?.billing.credits, 'x0.03')
+})
+
+test('parseCatalogDocument skips disabled rows and requires a cli agent', () => {
+  const parsed = parseCatalogDocument({
+    models: [
+      { id: 'on', maxInputTokens: 10, maxOutputTokens: 5 },
+      { id: 'off', maxInputTokens: 10, maxOutputTokens: 5, disabled: true },
+    ],
+    agents: [{ name: 'cli', models: ['on', 'off', 'ghost'] }],
+  })
+  assert.deepEqual(parsed.map(m => m.id), ['on'])
+  assert.throws(() => parseCatalogDocument({ models: [], agents: [{ name: 'app', models: ['x'] }] }),
+    /lists no cli agent models/)
+})
+
+test('chat carries the gate headers while refresh stays on the verified legacy shape', async () => {
+  const { calls, restore } = interceptFetch(({ url }) => {
+    if (String(url).endsWith('/v2/chat/completions')) {
+      return new Response('data: {}\n\n', { status: 200, headers: { 'Content-Type': 'text/event-stream' } })
+    }
+    return Response.json({ code: 0, data: { accessToken: 'renewed' } })
+  })
+  try {
+    const client = new WorkBuddyUpstreamClient()
+    await client.chatStream(credential('www.codebuddy.cn'), '{}')
+    // chat 路径补上官方客户端的闸门头（按区切语言）
+    assert.equal(headerOf(calls[0].init, 'X-CodeBuddy-Request'), '1')
+    assert.equal(headerOf(calls[0].init, 'Accept-Language'), 'zh-CN')
+    // 会话身份三连每次现生成、互不相同（国际网关的第二道闸，上游 issue #66）
+    const conversationId = headerOf(calls[0].init, 'X-Conversation-ID')
+    assert.notEqual(conversationId, '')
+    assert.notEqual(headerOf(calls[0].init, 'X-Conversation-Request-ID'), '')
+    assert.notEqual(headerOf(calls[0].init, 'X-Conversation-Message-ID'), '')
+    assert.notEqual(conversationId, headerOf(calls[0].init, 'X-Conversation-Request-ID'))
+    await client.refreshToken(credential('www.codebuddy.cn'))
+    // refresh 是"失败即掉登录"的一跳：字节不跟随 chat 对齐，不带闸门头
+    const refresh = calls[1]
+    assert.equal(headerOf(refresh.init, 'X-CodeBuddy-Request'), '')
+    assert.equal(headerOf(refresh.init, 'Accept-Language'), '')
+    assert.equal(headerOf(refresh.init, 'X-Auth-Refresh-Source'), 'workbuddy')
+  } finally { restore() }
+})
+
+test('billing headers identify the same client as chat and match the region language', async () => {
+  const { calls, restore } = interceptFetch(() => Response.json({ code: 0, data: {} }))
+  try {
+    const client = new WorkBuddyUpstreamClient()
+    await client.fetchCredits(credential('www.codebuddy.cn'))
+    const headers = calls[0].init.headers as HeadersInit
+    const h = new Headers(headers)
+    // UA 用单段 app 形态（billing 域官方不带 CLI 段），与 chat 的 CLIENT_UA 同人不同声道
+    assert.equal(h.get('User-Agent'), 'WorkBuddy/5.8.3')
+    assert.equal(h.get('X-CodeBuddy-Request'), '1')
+    assert.equal(h.get('Accept-Language'), 'zh-CN')
+    assert.equal(h.get('Origin'), 'https://www.codebuddy.cn')
+    assert.equal(h.get('X-Requested-With'), 'XMLHttpRequest')
+  } finally { restore() }
+})
+
+function model(id: string, credits: string) {
+  return {
+    id,
+    name: id,
+    contextWindow: 100,
+    maxTokens: 10,
+    supportsImages: false,
+    reasoning: { supports: false, onlyReasoning: false, canDisableThinking: true },
+    billing: { credits, badges: [] as string[] },
+  }
+}

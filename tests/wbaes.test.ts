@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { readFile } from 'node:fs/promises'
 import { helperCandidates } from '../src/wbaes.ts'
 
 interface FakeTree {
@@ -98,4 +99,13 @@ test('Windows layout JSON resolves a stub when activation.record is absent', () 
     ...probe(tree),
   })
   assert.ok(out.includes(real), `expected ${real} in ${JSON.stringify(out)}`)
+})
+
+test('wbaes awaits the promises flavor of access (the callback flavor breaks helper discovery)', async () => {
+  // v2.4.0 真实事故：access 从 node:fs（回调版）导入后被 await，同步抛
+  // ERR_INVALID_ARG_TYPE，protectorKeyFor 静默跳过所有候选、解封永远失败。
+  // 源码级守卫：access 不允许再从回调版模块导入。
+  const source = await readFile(new URL('../src/wbaes.ts', import.meta.url), 'utf8')
+  assert.doesNotMatch(source, /import \{[^}]*\baccess\b[^}]*\bfrom 'node:fs'/u)
+  assert.match(source, /\baccess\b[^]*?from 'node:fs\/promises'/u)
 })
