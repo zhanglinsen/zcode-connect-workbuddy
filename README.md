@@ -454,6 +454,9 @@ node src/cli.ts status
 **端口占用？** 首次安装可传 `-Port`。已有桥接在运行时不要起第二份副本；用原来的项目目录更新或先卸载。
 
 **WorkBuddy 401 或登录过期？** 打开对应区域的 WorkBuddy 重新登录，再重试状态 / 安装。不要把 token 发给别人排障。
+WorkBuddy 5.13+ 在 Windows 上也把实时认证文件迁到了 `~/.workbuddy/auth/`；本 fork 的自适应探针
+现在与 macOS 一致先读它再回落 `AppData`，所以重新登录后**无需任何配置**。若 `accounts` 仍显示
+旧账号，删掉 `%USERPROFILE%\.workbuddy-connect\workbuddy-<region>-auth.json` 再重试。
 
 **模型存在但调用失败？** 目录可见不代表每个模型都已验证。检查自己账号的权限、积分和网络；服务端限流或更新也可能导致失败。
 

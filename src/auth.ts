@@ -118,7 +118,15 @@ export function defaultDesktopAuthCandidates(
     ]
   }
   if (platform === 'win32') {
-    return [join(home, 'AppData', 'Local', ...tail), join(home, 'AppData', 'Roaming', ...tail)]
+    // WorkBuddy 5.13+ migrated the live auth file to ~/.workbuddy/auth on
+    // Windows too (leaving the old AppData copy behind, which freezes after
+    // the migration — `workbuddy-desktop.info.migrated` marks it). Probe the
+    // live directory first so the stale copy is never chosen over it.
+    return [
+      join(home, '.workbuddy', 'auth', FILE_BY_REGION[region]),
+      join(home, 'AppData', 'Local', ...tail),
+      join(home, 'AppData', 'Roaming', ...tail),
+    ]
   }
   if (platform !== 'linux') return []
   const linux = join(home, '.config', ...tail)
@@ -335,7 +343,8 @@ export class RegionCredentialStore {
     // identity, so a logout or account switch invalidates this immediately.
     // The write is awaited: it is one small file, once per cold start, and a
     // detached write would leave the state directory transiently locked.
-    if (cached === undefined && desktop.source === 'desktop' && desktop.expiresAtMs > Date.now()) {
+    if ((cached === undefined || cached.expiresAtMs < desktop.expiresAtMs)
+      && desktop.source === 'desktop' && desktop.expiresAtMs > Date.now()) {
       await writeJsonAtomic(this.path, {
         version: 1, region: this.options.region, desktopAccount: account, credential: desktop,
       } satisfies CacheDocument).catch(() => undefined)
@@ -408,6 +417,12 @@ export class RegionCredentialStore {
       if (account === undefined) continue
       const cached = await this.readCache(account)
       if (cached === undefined || cached.expiresAtMs <= Date.now() + 60_000) continue
+      // A fresher desktop login supersedes the cache. `auth.expiresAt` is
+      // plaintext (only the tokens are sealed), so this comparison costs no
+      // Electron spawn; without it a re-login leaves the stale cached token
+      // shadowing the new desktop credential until the old cache expires.
+      const desktopExpiresAtMs = expiryToMs(auth.expiresAt)
+      if (desktopExpiresAtMs > cached.expiresAtMs) continue
       return { desktop: { ...EMPTY_CREDENTIAL, uid, domain }, account, credential: { ...cached, source: 'cache' as const } }
     }
     return undefined

@@ -68,6 +68,32 @@ test('desktop logout disables a persisted cache immediately', async () => {
   } finally { await rm(f.root, { recursive: true, force: true }) }
 })
 
+test('a fresher desktop login supersedes the cached credential (re-login is not shadowed)', async () => {
+  const f = await fixture()
+  try {
+    const expired = Date.now() - 1000
+    await writeFile(f.auth, desktop('alice', 'www.codebuddy.cn', expired))
+    const store = new RegionCredentialStore({ region: 'cn', desktopPath: f.auth, stateDir: f.state, refresh: async () => ({ accessToken: 'refreshed-old', expiresInSec: 3600 }) })
+    // First resolve caches the refreshed (old-session) token with expiry now+1h.
+    assert.equal((await store.resolve()).accessToken, 'refreshed-old')
+    const cachedExpiry = Date.now() + 3_600_000
+    // The user re-logs in in the desktop app: the desktop file is rewritten with
+    // a newer token whose plaintext expiry is LATER than the stale cache's.
+    const fresh = JSON.stringify({
+      auth: { accessToken: 'relogin-fresh', refreshToken: 'relogin-refresh', expiresAt: cachedExpiry + 3_600_000, domain: 'www.codebuddy.cn' },
+      account: { uid: 'alice' },
+    })
+    await writeFile(f.auth, fresh)
+    // The stale cache must not shadow the fresh desktop credential.
+    const current = await store.current()
+    assert.equal(current?.accessToken, 'relogin-fresh')
+    // ...and the cache file is rewritten to the fresh credential, so later
+    // reads stay on it rather than on the pre-relogin token.
+    const saved = JSON.parse(await readFile(store.cacheFile(), 'utf8')) as { credential: { accessToken: string } }
+    assert.equal(saved.credential.accessToken, 'relogin-fresh')
+  } finally { await rm(f.root, { recursive: true, force: true }) }
+})
+
 test('refresh cache stays private and desktop auth is never modified', async () => {
   const f = await fixture()
   try {
@@ -133,6 +159,14 @@ test('macOS probes the live ~/.workbuddy/auth directory before the legacy Applic
   assert.ok(out.some(p => p.includes('Library/Application Support')), 'legacy copy stays as fallback')
   const global = defaultDesktopAuthCandidates('global', { platform: 'darwin', home: '/Users/u', env: {} })
   assert.equal(global[0], '/Users/u/.workbuddy/auth/workbuddy-desktop-ai.info')
+})
+
+test('Windows probes the live ~/.workbuddy/auth directory (5.13+ migration) before AppData', () => {
+  const out = defaultDesktopAuthCandidates('cn', { platform: 'win32', home: 'C:\\Users\\u', env: {} })
+  assert.equal(out[0], 'C:\\Users\\u\\.workbuddy\\auth\\workbuddy-desktop.info')
+  assert.ok(out.some(p => p.includes('AppData')), 'legacy AppData copies stay as fallback')
+  const global = defaultDesktopAuthCandidates('global', { platform: 'win32', home: 'C:\\Users\\u', env: {} })
+  assert.equal(global[0], 'C:\\Users\\u\\.workbuddy\\auth\\workbuddy-desktop-ai.info')
 })
 
 test('status returns account state without access or refresh tokens', async () => {

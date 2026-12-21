@@ -2,6 +2,26 @@
 
 按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 组织，版本号遵循 [SemVer](https://semver.org/lang/zh-CN/)。
 
+## [2.7.1] - 2026-12-21
+
+**Windows 5.13+ 认证文件位置迁移适配**：重新登录后桥仍读旧文件、且旧缓存遮蔽新登录的两个问题。
+
+### Fixed
+
+- **`src/auth.ts`（Windows 认证文件候选路径）**：WorkBuddy 5.13+ 在 Windows 上同样把实时认证文件
+  迁到 `~/.workbuddy/auth/`（旧 `AppData` 副本停更，旁边有 `workbuddy-desktop.info.migrated` 标记）。
+  之前 `defaultDesktopAuthCandidates('win32')` 只探 `AppData\Local` / `AppData\Roaming`，桌面端在
+  5.13.2 上重新登录后写进 `~/.workbuddy/auth/` 的新凭据完全看不到——桥继续拿旧文件里的死 token
+  去请求，报 502 / 401。现在 Windows 与 macOS 一致：先探 `~/.workbuddy/auth/<file>`，再回落两个
+  AppData 目录（旧副本保留为兜底）。
+- **`src/auth.ts`（`readWarmCredential` 缓存遮蔽新登录）**：旧逻辑只比较"缓存是否过期"，不看
+  桌面文件是否比缓存更新。桌面端重新登录后（同一账号新 token、`auth.expiresAt` 更晚），暖缓存里
+  的旧 token 会一直遮蔽桌面新凭据直到缓存自己过期——旧登录的 token 已被上游吊销时表现为
+  持续 401。修复：读出桌面文件明文 `auth.expiresAt`（token 是加密的，expiresAt 不是，零 Electron
+  spawn），桌面更新时跳过暖缓存走完整解读；`currentAnchored` 写入缓存的条件也从"无缓存"放宽为
+  "无缓存或缓存更旧"，把新凭据立即落盘。
+- 测试：`tests/auth.test.ts` 新增 Windows 路径顺序用例与"重新登录后缓存不得遮蔽新桌面凭据"回归用例。
+
 ## [2.7.0] - 2026-12-18
 
 **设备指纹（虚拟派生档，默认关）**：每个账号获得稳定互异的"虚拟设备"标识。
