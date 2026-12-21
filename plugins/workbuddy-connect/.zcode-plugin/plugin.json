@@ -1,6 +1,6 @@
 {
   "name": "workbuddy-connect",
-  "version": "2.7.1",
+  "version": "2.8.0",
   "description": "把本机已登录的 WorkBuddy 账号模型（含免费模型）接入 ZCode，本地桥接 + 一键注册 provider。",
   "author": {
     "name": "glunsan"

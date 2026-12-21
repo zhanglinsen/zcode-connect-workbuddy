@@ -403,7 +403,7 @@ export async function main(): Promise<void> {
     const { defaultProviderConfigPath, installZCode } = await import('./zcode.ts')
     const configPath = args.values.config ?? defaultProviderConfigPath()
     console.log(JSON.stringify(await installZCode({
-      bridgeUrl: baseUrl, token: config.token, regions,
+      bridgeUrl: baseUrl, token: config.token, regions, stateDir,
       ...args.values.config === undefined ? {} : { configPath: args.values.config },
       ...args.values['free-only'] === true ? { freeOnly: true } : {},
     }), null, 2))

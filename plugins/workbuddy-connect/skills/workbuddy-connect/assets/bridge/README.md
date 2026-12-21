@@ -288,6 +288,18 @@ baseUrl 是 loopback 的同区域路径」三条同时成立的条目。用户�
 它只增删自己那条 provider 和它名下的 model 规则，其他 provider、`providerOrder` 和你手写的规则都保持原样。
 从 1.4.x 升级时，旧的 `workbuddy-<region>-anthropic` / `-responses` 两条会**自动清掉**（只在它们仍指向本桥时才删）。
 
+### 模型选择器里的「模型名 · x倍率」
+
+ZCode 对自定义 provider 不读取 `/v1/models`，模型选择器显示的就是 **modelId 原文**。
+`install` 会把模型目录里的展示名（例如 `Deepseek-V4.1-Flash · x0.00`）当作 ZCode 的 modelId 注册，
+并把「别名 → 真实模型 id」写进桥的状态目录 `~/.workbuddy-connect/model-aliases.json`；
+桥收到 `/responses` 请求时先按当前区域查这张表，把展示名还原成真实 id 再查目录、调上游：
+
+- 显示用别名，**上游业务永远只看到真实 id**（鉴权、计费、目录查询都按真实 id）。
+- 别名是**安装时快照**：目录里的模型名或倍率变了，重跑 `install --region <cn|global>` 即可刷新。
+- 旧会话/直接调 API 里存的真实 id 照常可用（未登记的 id 原样透传），别名永不出现在上游请求体里。
+- 展示名里的 `/`、`$` 会被换成全角 `／`、`＄`，避免 ZCode 按 `provider/model$level` 拆分时截断。
+
 真实调用（会消耗积分，建议先用免费模型）：
 
 ```powershell

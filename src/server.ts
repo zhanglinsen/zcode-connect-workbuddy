@@ -9,6 +9,7 @@ import { CompletionAccumulator, readSse } from './sse.ts'
 import { packageVersion } from './version.ts'
 import { shapeChatBody, shapeOptionsFromEnv, type ShapeOptions } from './shape.ts'
 import { responsesToChat, chatToResponsesObject, ResponsesStreamEncoder, type FrameWriter } from './responses.ts'
+import { readModelAliasMap, resolveModelAlias } from './model-aliases.ts'
 
 export type Region = WorkBuddyRegion
 export interface RegionStore {
@@ -227,8 +228,15 @@ export function createBridge(options: BridgeOptions) {
       if (!Array.isArray(chat['messages']) || chat['messages'].length === 0) {
         fail(res, 400, 'invalid_request', 'A non-empty input is required'); return
       }
+      // ZCode's picker labels are the modelIds install registered as display
+      // aliases (`模型名 · x倍率`). Map them back to the real upstream id here;
+      // an unlisted id (old sessions, direct API use) passes through untouched.
+      const requestedModel = body.model
+      const aliases = options.stateDir === undefined ? {} : await readModelAliasMap(options.stateDir, region).catch(() => ({}))
+      const realModelId = resolveModelAlias(aliases, requestedModel)
+      chat['model'] = realModelId
       const catalog = await models(region, credential)
-      const model = catalog.find(m => m.id === body.model)
+      const model = catalog.find(m => m.id === realModelId)
       if (!model) {
         fail(res, 404, 'model_not_found', 'Model is not available in this WorkBuddy region'); return
       }
@@ -281,7 +289,7 @@ export function createBridge(options: BridgeOptions) {
       // 换号只发生在流开始之前——一旦上游开始回 SSE，这轮对话就钉在这个账号上。
       for (let failover = 0; !result.ok && failover < FAILOVER_ATTEMPTS; failover++) {
         if (!SWITCHABLE_KINDS.has(result.kind) || controller.signal.aborted) break
-        const next = await options.stores[region].rotate?.(credential, result.kind, String(body.model))
+        const next = await options.stores[region].rotate?.(credential, result.kind, realModelId)
         if (next === undefined || next === credential) break
         credential = next
         result = await client.chatStream(credential, prepared, controller.signal)
@@ -292,9 +300,9 @@ export function createBridge(options: BridgeOptions) {
         // goes to this process's stderr, which the supervising task log keeps:
         // without it every 4xx looks identical and is unactionable.
         const detail = String(result.message ?? '').replace(/\s+/gu, ' ').trim().slice(0, 300)
-        console.error(`workbuddy-connect: upstream rejected ${region}/${String(body.model)} (${result.kind}, HTTP ${result.status}): ${detail}`)
+        console.error(`workbuddy-connect: upstream rejected ${region}/${realModelId} (${result.kind}, HTTP ${result.status}): ${detail}`)
         await captureRejectedRequest(options.stateDir, {
-          at: new Date().toISOString(), region, model: String(body.model),
+          at: new Date().toISOString(), region, model: realModelId,
           kind: result.kind, status: result.status, upstream: detail, chat,
         })
         fail(res, errorStatus[result.kind], result.kind, `WorkBuddy ${region} rejected the request (${result.kind}, HTTP ${result.status})`); return

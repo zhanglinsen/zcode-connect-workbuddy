@@ -275,3 +275,33 @@ test('resends the advisory 11128 block once and keeps ordinary 400s single-shot'
   assert.equal(calls, 1)
   assert.doesNotMatch(await rejected.text(), /bad field/)
 })
+
+test('a display-label alias resolves to the real upstream model id; the label never reaches upstream', async t => {
+  const { mkdtemp, rm } = await import('node:fs/promises')
+  const { join } = await import('node:path')
+  const { writeModelAliasRegion } = await import('../src/model-aliases.ts')
+  const stateDir = await mkdtemp(join(process.cwd(), '.test-server-alias-'))
+  t.after(() => rm(stateDir, { recursive: true, force: true }))
+  await writeModelAliasRegion(stateDir, 'global', new Map([['sample', 'Sample · x0.00']]))
+  const seen: any[] = []
+  const bridge = createBridge({ port: 0, token, stores, stateDir, client: {
+    async fetchModels() { return [model] },
+    async fetchCredits() { return { total: 0, accounts: [] } },
+    async chatStream(_c: any, body: any) {
+      seen.push(JSON.parse(body))
+      return { ok: true, response: sse(textChunks) }
+    },
+  } })
+  const url = await bridge.listen()
+  t.after(() => bridge.close())
+  // The picker sends the display label; the upstream must receive `sample`.
+  const res = await fetch(`${url}/global/v1/responses`, { method: 'POST', headers, body: JSON.stringify({ model: 'Sample · x0.00', input: 'test' }) })
+  assert.equal(res.status, 200)
+  await res.json()
+  assert.equal(seen[0].model, 'sample')
+  // The real id still works directly (old sessions, automation, direct API).
+  const direct = await fetch(`${url}/global/v1/responses`, { method: 'POST', headers, body: JSON.stringify({ model: 'sample', input: 'test' }) })
+  assert.equal(direct.status, 200)
+  await direct.json()
+  assert.equal(seen[1].model, 'sample')
+})

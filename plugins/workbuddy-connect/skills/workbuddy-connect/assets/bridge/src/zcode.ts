@@ -24,6 +24,7 @@ import { homedir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { readJsonFile, writeJsonAtomic } from './storage.ts'
+import { assignModelAliases, writeModelAliasRegion } from './model-aliases.ts'
 
 export type ZCodeRegion = 'cn' | 'global'
 
@@ -37,6 +38,12 @@ export interface ZCodeInstallOptions {
   freeOnly?: boolean
   /** Test or portable override; production defaults to the ZCode personal config. */
   configPath?: string
+  /**
+   * Bridge state directory. When set, the alias table mapping display labels
+   * back to real model ids is written there (`model-aliases.json`), so the
+   * bridge can resolve the labels registered here.
+   */
+  stateDir?: string
 }
 
 export interface ZCodeRemoveOptions {
@@ -87,6 +94,8 @@ type JsonRecord = Record<string, unknown>
 /** One model as the bridge's `/v1/models` advertises it. */
 interface BridgeModel {
   id: string
+  /** Catalog display label (`模型名 · x倍率`); registered as the ZCode modelId alias. */
+  label?: string
   contextWindow?: number
   maxTokens?: number
   supportsImages: boolean
@@ -268,6 +277,7 @@ function bridgeModels(body: unknown, freeOnly: boolean): { models: BridgeModel[]
       : []
     models.push({
       id: raw['id'],
+      ...(typeof raw['name'] === 'string' && raw['name'].trim() !== '' ? { label: raw['name'] } : {}),
       contextWindow: positiveInteger(raw['context_window']) ?? positiveInteger(raw['context_length']),
       maxTokens: positiveInteger(raw['max_output_tokens']),
       supportsImages: raw['supports_vision'] === true,
@@ -303,7 +313,7 @@ function optionMaps(efforts: readonly string[], maxTokens: number | undefined): 
 }
 
 /** The ZCode model rule for one bridge model. */
-function modelRule(providerId: string, model: BridgeModel): JsonRecord {
+function modelRule(providerId: string, model: BridgeModel, modelId: string = model.id): JsonRecord {
   const contextWindow = model.contextWindow ?? 200_000
   const properties: JsonRecord = {
     requiresMfjsToolSchema: false,
@@ -326,7 +336,7 @@ function modelRule(providerId: string, model: BridgeModel): JsonRecord {
   const optionSpecs = optionMaps(model.reasoningEfforts ?? [], model.maxTokens)
   return {
     providerId,
-    modelId: model.id,
+    modelId,
     config: {
       enabled: true,
       properties,
@@ -452,10 +462,17 @@ export async function installZCode(options: ZCodeInstallOptions): Promise<ZCodeI
   for (const region of regions) {
     const baseUrl = bridgeRegionBaseUrl(options.bridgeUrl, region)
     const catalog = catalogs.get(region)!
-    const modelIds = catalog.models.map(model => model.id)
+    // ZCode's picker shows the modelId verbatim, so register the display label
+    // (`模型名 · x倍率`) as the modelId and remember label → real id for the
+    // bridge. The bridge resolves it before the request reaches upstream.
+    const aliases = options.stateDir === undefined
+      ? new Map<string, string>()
+      : assignModelAliases(catalog.models.map(model => ({ id: model.id, ...(model.label === undefined ? {} : { label: model.label }) })))
+    if (options.stateDir !== undefined) await writeModelAliasRegion(options.stateDir, region, aliases)
+    const modelIds = catalog.models.map(model => aliases.get(model.id) ?? model.id)
     const providerId = providerIdFor(region)
     const nextProvider = providerRule(providerId, region, baseUrl, options.token, modelIds)
-    const ownedModelRules = catalog.models.map(model => modelRule(providerId, model))
+    const ownedModelRules = catalog.models.map(model => modelRule(providerId, model, aliases.get(model.id) ?? model.id))
 
     const previousIndex = rules.findIndex(rule => isOwnProvider(rule, providerId))
     const previousProvider = previousIndex === -1 ? undefined : rules[previousIndex]

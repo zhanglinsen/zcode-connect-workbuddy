@@ -2,6 +2,34 @@
 
 按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 组织，版本号遵循 [SemVer](https://semver.org/lang/zh-CN/)。
 
+## [2.8.0] - 2026-12-21
+
+**模型选择器里显示「模型名 · x倍率」（显示别名）**：ZCode 对自定义 provider 没有显示名/价格字段，
+模型选择器只显示原始 `modelId`。现在注册时把目录里的展示名（`模型名 · x倍率`，如
+`Deepseek-V4.1-Flash · x0.00`）当作 ZCode 的 `modelId` 注册，桥在收到请求时再把它还原成真实模型 id
+发给上游——**业务永远用真实 id，显示才用别名**。
+
+### Added
+
+- `src/model-aliases.ts`：别名表的纯逻辑与读写。`sanitizeModelAlias` 把展示名里的 `/`、`$`
+  换成全角 `／`、`＄`（避免 ZCode 按 `provider/model$level` 切分时截断）；`assignModelAliases`
+  保证别名唯一，且不与任何真实模型 id 冲突（冲突/重名/无名字时回落真实 id）；
+  别名表按区域存到 `<stateDir>/model-aliases.json`（仅存 `alias → 真实 id`，不存恒等映射）。
+- `src/zcode.ts`：`installZCode` 新增 `stateDir` 选项。传入时把展示名注册为 `modelId` 并写入别名表；
+  不传时行为与旧版一致（注册真实 id，向后兼容）。目录里的 `name` 字段现在作为 `label` 保留。
+- `src/server.ts`：`/responses` 收到请求后先查当前区域的别名表，把别名还原为真实 id 再查目录、
+  调上游、记日志。未登记的名字原样透传——**旧会话里存的真实 id、直接调 API 的真实 id 都照常工作**；
+  别名本身永远不发给上游。
+- 测试：`tests/model-aliases.test.ts`（3 个），`tests/zcode.test.ts` 新增「注册展示名并写别名表」
+  与「无 stateDir 时注册真实 id」两个用例，`tests/server.test.ts` 新增「别名还原为真实 id、
+  别名不出现在上游请求体里」用例。
+
+### Notes
+
+- 别名是**安装时快照**：目录里的模型名或倍率变了，重新跑一次 `install --region <cn|global>` 即可刷新
+  （别名表随 install 重写，ZCode 里的 `personalModelIds`/`modelOrder`/`modelRules` 同步更新）。
+- 前缀里的 `模型名 · x倍率` 只是给选择器看的；上游计费、鉴权、请求体仍按真实模型 id 走。
+
 ## [2.7.1] - 2026-12-21
 
 **Windows 5.13+ 认证文件位置迁移适配**：重新登录后桥仍读旧文件、且旧缓存遮蔽新登录的两个问题。

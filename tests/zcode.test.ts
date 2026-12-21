@@ -501,3 +501,37 @@ test('providers lists every registry entry and flags the retired layout', async 
   assert.equal(providers[0].enabled, true)
   assert.deepEqual(await listZCodeProviders(join(root, 'absent.json')), [])
 })
+
+test('install registers display labels as modelIds and writes the alias table', async t => {
+  const f = await fixture()
+  t.after(f.cleanup)
+  const stateDir = await mkdtemp(join(process.cwd(), '.test-zcode-alias-'))
+  t.after(() => rm(stateDir, { recursive: true, force: true }))
+  const named = [
+    { ...freeRow, name: 'Hy3 · x0.00' },
+    { ...paidRow, name: 'GLM-5.3 · x0.79' },
+  ]
+  await withFetch(() => catalog(named), () => installZCode({
+    bridgeUrl, token, regions: ['cn'], configPath: f.path, stateDir,
+  }))
+  const written = JSON.parse(await readFile(f.path, 'utf8'))
+  const ours = written.config.providerConfigRules.providerRules[1]
+  assert.deepEqual(ours.config.personalModelIds, ['Hy3 · x0.00', 'GLM-5.3 · x0.79'])
+  assert.deepEqual(ours.config.modelOrder, ['Hy3 · x0.00', 'GLM-5.3 · x0.79'])
+  assert.deepEqual(
+    written.config.modelConfigRules.providerModelRules.filter((rule: any) => rule.providerId === 'workbuddy-cn').map((rule: any) => rule.modelId),
+    ['Hy3 · x0.00', 'GLM-5.3 · x0.79'],
+  )
+  const aliases = JSON.parse(await readFile(join(stateDir, 'model-aliases.json'), 'utf8'))
+  assert.deepEqual(aliases.regions.cn, { 'Hy3 · x0.00': 'hy3', 'GLM-5.3 · x0.79': 'glm-5.3' })
+})
+
+test('without a stateDir the real model ids are registered (backward compatible)', async t => {
+  const f = await fixture()
+  t.after(f.cleanup)
+  const named = [{ ...freeRow, name: 'Hy3 · x0.00' }]
+  await withFetch(() => catalog(named), () => installZCode({ bridgeUrl, token, regions: ['cn'], configPath: f.path }))
+  const written = JSON.parse(await readFile(f.path, 'utf8'))
+  // No alias table to resolve labels, so keep the real id.
+  assert.deepEqual(written.config.providerConfigRules.providerRules[1].config.personalModelIds, ['hy3'])
+})
