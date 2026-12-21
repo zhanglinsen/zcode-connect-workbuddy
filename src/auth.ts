@@ -421,8 +421,11 @@ export class RegionCredentialStore {
       // plaintext (only the tokens are sealed), so this comparison costs no
       // Electron spawn; without it a re-login leaves the stale cached token
       // shadowing the new desktop credential until the old cache expires.
+      // When superseded, give up on the warm path entirely: falling through to
+      // the next candidate (a legacy AppData copy) would put the same stale
+      // cache back on top.
       const desktopExpiresAtMs = expiryToMs(auth.expiresAt)
-      if (desktopExpiresAtMs > cached.expiresAtMs) continue
+      if (desktopExpiresAtMs > cached.expiresAtMs) return undefined
       return { desktop: { ...EMPTY_CREDENTIAL, uid, domain }, account, credential: { ...cached, source: 'cache' as const } }
     }
     return undefined

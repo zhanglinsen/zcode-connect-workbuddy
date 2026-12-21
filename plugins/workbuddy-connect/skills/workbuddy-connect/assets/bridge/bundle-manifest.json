@@ -18,7 +18,7 @@
     "scripts/Uninstall.ps1": "77e2f2ccd530b155acae822bf8a492ca85c0b462b3de57f84106b276349bcea2",
     "scripts/macos/install-macos.sh": "0d2962e1844c15be20d19465e21b5b1d15ac09ca3133223d633e92212e228f7c",
     "scripts/macos/uninstall-macos.sh": "8f27c0576f7ff83201724bdbc90ca93cc3b6284a3ecba8381ae1308469e11c10",
-    "src/auth.ts": "dc964fbbf87bd3117b241dd1f5d8e135e1d1107ec6d01d25f3de3f5260796cfb",
+    "src/auth.ts": "08b075879ee6510e470745409c779c3f1b48b690aa0320244815eee7d1d0583a",
     "src/cli.ts": "5fb5a37ed31eee165186f32c2bb0debbb2d55cea44eb81ea13d70bb45e202571",
     "src/codex.ts": "0fb2cc82f787388de56ff47f882d6fd54e94332b5bfe51bde5308a871a7ad4e5",
     "src/device-id.ts": "3cf5dd2d0f1c00833ec625a229e727069c2f8cc9083e8ba0020424f44b15ad30",
