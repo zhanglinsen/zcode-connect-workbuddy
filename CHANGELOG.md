@@ -2,6 +2,56 @@
 
 按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 组织，版本号遵循 [SemVer](https://semver.org/lang/zh-CN/)。
 
+## [2.9.0] - 2026-12-22
+
+**从上游 `dsh-workbuddy-connect` 5.40.2→5.43.0 同步协议与客户端形态修复**（错误分类、积分读取、
+CN 网关覆盖、出站归属头），并补充对应用例。
+
+### Added
+
+- `src/cn-gateway.ts`：CN 网关主机覆盖（移植自上游 `cn-gateway.ts` / 5.42.0 PR #475）。
+  `WORKBUDDY_CN_BASE` 可指向官方白名单里的另一台 CN 主机（`copilot.tencent.com` /
+  `tencentbuddy.com` / `workbuddy.cn` / `codebuddy.cn` 的可注册域内子域），仅接受 https，
+  路径/查询丢弃；chat、billing、目录读取跟随覆盖，`Origin`/`Referer` 仍用 billing 主机。
+- `src/probe.ts`：新增 `parseUpstreamResetAt()`（上游 `probe.ts` 同名函数）——从 429 错误体里的
+  `将在 … UTC+8 重置` / `will reset at … UTC+8` 句子里解析重置时刻（按声明的 UTC 偏移换算，
+  日历溢出拒绝），用于 `soft_rate` 的 `Retry-After`。
+- `src/upstream.ts`：`/responses` 错误增加 `x-should-retry: false` + 由 `parseUpstreamResetAt`
+  换算的 `Retry-After`（仅 `soft_rate`；解析不出时间不编造），与上游 shim 5.43.0（PR #483）一致。
+- 测试：`tests/cn-gateway.test.ts`（白名单/近似域/协议/重置时间解析），`tests/upstream.test.ts`
+  新增错误分类、出站头、CN 主机覆盖、积分读取（含月度包/精确值/企业端点/`codebuddy.ai`）用例。
+
+### Fixed
+
+- **错误分类**（`classifyUpstreamError`）补齐上游 5.40.2+ 的业务码与边缘判断：
+  - `14018`("Credits exhausted") 按业务码归 `hard_credit`（补上复数 `credits exhausted` 等 marker），
+    不再落到 `soft_rate`；
+  - `14003` 归 `model_busy`（模型级限流，不给账号记结论也不换号），`11102` 归 `model_not_found`
+    （已退役模型 id）；
+  - openresty/APISIX 的 HTML `401/403` 归 `gateway_auth`（边缘拒绝，不当作凭据吊销；`readEnvelope`
+    的 non-JSON 路径同样识别）。
+  - `pool-store.ts` 的 `probeOutcomeOf()` 对 `model_busy` / `model_not_found` / `gateway_auth`
+    返回 undefined（不换号、不记账号级冷却）。
+- **积分读取**（`fetchCredits`）对齐上游 #427/#441/#58：
+  - 只统计 `CapacityUnit` 为 `credits` / `credit`（忽略 `point` 资源点；缺失单位时按
+    `SubProductCode` 含 `resource_points` 排除，两者都缺则保留）；
+  - 优先读 `*Precise` 字符串字段（小数余额），保留 `CapacityType 4` 月度资源包（标记 `monthly`，
+    不过期），丢弃已耗尽/过期的一次性赠送包；
+  - 企业账号改走 `/billing/meter/get-enterprise-user-usage`（`limitNum - credit`）。
+- **出站头**（上游 5.43 的 balanced 档）：chat 归属头统一为 `X-Product` / `X-IDE-Name` /
+  `X-IDE-Type` = `WorkBuddy` + `X-Agent-Purpose: conversation` + `X-IDE-Version`，补
+  `X-Root-Request-ID`（与 `X-Conversation-Request-ID` 同值）与 `X-Private-Data: true`
+  （fail-closed 默认值）；billing 同步归属头；refresh 仍保持原字节不变（不带新头和隐私头）。
+- **认证**（`src/auth.ts`）：`regionOf` 接受 `codebuddy.ai` 为 global；`WorkBuddyRefreshOutcome`
+  支持 `refreshExpiresInSec`（刷新时更新 `refreshExpiresAtMs`）；同账号并发刷新期间若桌面出现
+  更新登录（token 不同且到期更晚）则采用新登录、不回写旧刷新结果。
+- 测试 `tests/upstream.test.ts` 的 billing 头用例改用非企业凭据（企业账号现在走企业积分端点）。
+
+### Notes
+
+- CN 侧当前本机 token 仍被上游边缘 401 拒绝（`gateway_auth`）：按约定停在汇报，不在代码或
+  运行态里做绕过；需用户在桌面端正常重新登录后重跑 `install --region cn` 刷新 CN 别名。
+
 ## [2.8.0] - 2026-12-21
 
 **模型选择器里显示「模型名 · x倍率」（显示别名）**：ZCode 对自定义 provider 没有显示名/价格字段，

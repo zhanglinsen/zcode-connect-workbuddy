@@ -9,6 +9,7 @@
 
 import { randomUUID } from 'node:crypto'
 import type { WorkBuddyCredential } from './auth.ts'
+import { resolveCnGateway, WORKBUDDY_CN_BASE_ENV } from './cn-gateway.ts'
 import type { WorkBuddyDeviceHeaders } from './device.ts'
 import type { ProbeAttempt } from './probe.ts'
 import { PROBE_MAX_TOKENS, PROBE_PROMPT } from './probe.ts'
@@ -20,8 +21,14 @@ export type WorkBuddyRegion = 'cn' | 'global'
 export type UpstreamErrorKind =
   | 'hard_credit'
   | 'soft_rate'
+  /** Model-scoped throttle (business code 14003): not an account failure. */
+  | 'model_busy'
   | 'session_dead'
+  /** Retired model id (business code 11102): a fact about the model. */
+  | 'model_not_found'
   | 'not_found'
+  /** HTML 401/403 from the gateway edge (openresty/APISIX), not a business verdict. */
+  | 'gateway_auth'
   | 'server'
   | 'client'
 
@@ -92,6 +99,8 @@ export interface WorkBuddyCreditAccount {
   size: number
   /** 包到期时刻（ms）；上游未给或无法解析时缺省。积分到期风险据此计算。 */
   endTimeMs?: number
+  /** 月度资源包（容量类型 4）：按周期重置而非到期作废。 */
+  monthly?: boolean
 }
 
 /** Aggregated credit answer for one credential. */
@@ -126,6 +135,8 @@ export interface WorkBuddyRefreshOutcome {
   accessToken: string
   refreshToken?: string
   expiresInSec?: number
+  /** Refresh-token lifetime in seconds, when the upstream reports `refreshExpiresIn`. */
+  refreshExpiresInSec?: number
   domain?: string
 }
 
@@ -162,6 +173,17 @@ const APP_CHANNEL_UA = 'WorkBuddy/5.8.3'
 const CATALOG_CLI_UA = 'CLI/2.63.2 CodeBuddy/2.63.2'
 /** The app version inside `PRODUCT_UA`, for headers that need it alone. */
 const APP_VERSION = PRODUCT_UA.match(/WorkBuddy\/([^\s]+)/u)?.[1] ?? '5.8.3'
+/**
+ * 归属头的产品名。`WorkBuddy` 而不是 `SaaS`：SaaS 是泛化标签，官方客户端从
+ * 不会这样称呼自己；Name / Type / Product 同值是官方客户端的形状。
+ */
+const ATTRIBUTION_CLIENT_NAME = 'WorkBuddy'
+/**
+ * `X-Private-Data` 的 fail-closed 默认值（`true` = 这段对话不用于改进模型）。
+ * 上游插件会读本机 WorkBuddy 的「体验优化计划」开关；本桥不读桌面设置文件，
+ * 按代价不对称选保守侧：多发一次 true 只少一次数据使用机会，错发 false 不可撤回。
+ */
+const PRIVATE_DATA_DEFAULT = 'true'
 
 /** The modern product-config document both gateways serve, per client channel. */
 const CATALOG_CONFIG_PATH = '/v3/config'
@@ -174,11 +196,18 @@ const ERROR_BODY_LIMIT = 4096
 
 /** Insufficient-credit markers, ASCII lowercase plus the original Chinese. */
 const HARD_CREDIT_MARKERS: readonly string[] = [
-  'insufficient credit', 'no credit', 'credit exhausted', 'out of credit',
-  'quota exceeded', 'quota exhaust', 'payment required', 'credit not enough',
-  'not enough credit',
+  'insufficient credit', 'no credit', 'credit exhausted', 'credits exhausted',
+  'out of credit', 'quota exceeded', 'quota exhaust', 'payment required',
+  'credit not enough', 'not enough credit', 'credits not enough',
   '积分不足', '额度不足', '余额不足', '积分用完', '额度用尽', '没有积分',
 ]
+
+/** Business code of the exhaustion refusal (14018): "Credits exhausted…". */
+const CREDITS_EXHAUSTED_CODE = 14018
+/** Model-scoped throttle (14003): the model is busy, not the account. */
+const MODEL_BUSY_CODE = 14003
+/** Retired model id (11102): a fact about the model, not the account. */
+const MODEL_NOT_FOUND_CODE = 11102
 
 /** The concrete effort spellings WorkBuddy exposes on the wire. */
 const EFFORT_VALUES: readonly WorkBuddyEffort[] = ['low', 'medium', 'high', 'xhigh', 'max']
@@ -282,6 +311,69 @@ function resolveUpstreamBilling(wrapped: Record<string, unknown>): { billing: Wo
 /** Session-invalidation markers that mean "sign in again in the WorkBuddy app". */
 const SESSION_DEAD_MARKERS: readonly string[] = ['Offline user session not found', '12153']
 
+/**
+ * The business code a failure envelope states, or undefined when it names none.
+ *
+ * Reads JSON when possible (accepting `code`, `error.data.code`,
+ * `error.code`, `data.code`, number or numeric string) and falls back to a
+ * quoted-key text scan anchored on the digits — a hex request id cannot
+ * promote an unrelated body.
+ */
+function businessCodeOf(body: string): number | undefined {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(body) as unknown
+  } catch {
+    const match = /"code"\s*:\s*"?(\d{4,6}(?!\d))/u.exec(body)
+    return match?.[1] === undefined ? undefined : Number(match[1])
+  }
+  if (typeof parsed !== 'object' || parsed === null) return undefined
+  const raw = parsed as Record<string, unknown>
+  const asCode = (value: unknown): number | undefined => {
+    if (typeof value === 'number' && Number.isInteger(value)) return value
+    if (typeof value === 'string' && /^\d{4,6}$/u.test(value.trim())) return Number(value.trim())
+    return undefined
+  }
+  const direct = asCode(raw['code'])
+  if (direct !== undefined) return direct
+  const error = raw['error']
+  if (typeof error === 'object' && error !== null) {
+    const data = (error as Record<string, unknown>)['data']
+    if (typeof data === 'object' && data !== null) {
+      const nested = asCode((data as Record<string, unknown>)['code'])
+      if (nested !== undefined) return nested
+    }
+    const errorCode = asCode((error as Record<string, unknown>)['code'])
+    if (errorCode !== undefined) return errorCode
+  }
+  const data = raw['data']
+  if (typeof data === 'object' && data !== null) return asCode((data as Record<string, unknown>)['code'])
+  return undefined
+}
+
+/** Whether a failure body states this business code, in any spelling. */
+function statesBusinessCode(body: string, code: number): boolean {
+  const stated = businessCodeOf(body)
+  if (stated !== undefined) return stated === code
+  return body.toLowerCase().includes(`"code":${code}`)
+}
+
+/**
+ * Gateway (openresty/APISIX) edge rejection, detected from its HTML error page.
+ *
+ * The business APIs answer JSON; the gateway answers an HTML error page before
+ * the request is routed. WHAT that rejection means is NOT decidable from the
+ * body alone: an APISIX 401 has been measured on a token that answered 200 on
+ * other routes, and an anonymous request gets the byte-identical page. The
+ * only conclusive revocation signal is a business JSON body carrying `12153` /
+ * `Offline user session not found`, or a 401/403 on the REFRESH hop.
+ */
+export function isGatewayAuthRejection(status: number, text: string): boolean {
+  if (status !== 401 && status !== 403) return false
+  const lower = text.toLowerCase()
+  return lower.includes('openresty') || lower.includes('apisix') || lower.includes('authorization required')
+}
+
 /** Classify an upstream failure from its HTTP status and body excerpt. */
 export function classifyUpstreamError(status: number, body: string): UpstreamErrorKind {
   if (status === 402) return 'hard_credit'
@@ -289,11 +381,24 @@ export function classifyUpstreamError(status: number, body: string): UpstreamErr
   for (const marker of HARD_CREDIT_MARKERS) {
     if (lower.includes(marker.toLowerCase()) || body.includes(marker)) return 'hard_credit'
   }
+  // The code path, in addition to the markers: the live 14018 body spells
+  // "Credits exhausted.", a wording change must not silently downgrade
+  // "go top up" into "wait a bit". Checked before model_busy so a body
+  // carrying both resolves to the actionable wallet answer.
+  if (statesBusinessCode(body, CREDITS_EXHAUSTED_CODE)) return 'hard_credit'
   for (const marker of SESSION_DEAD_MARKERS) {
     if (body.includes(marker)) return 'session_dead'
   }
+  // Model-scoped throttle (14003) and retired model id (11102) are facts about
+  // the MODEL, not the account: checked before the plain status branches so a
+  // 429/400 carrying them is not filed as soft_rate/client.
+  if (statesBusinessCode(body, MODEL_BUSY_CODE)) return 'model_busy'
+  if (statesBusinessCode(body, MODEL_NOT_FOUND_CODE)) return 'model_not_found'
   if (status === 429) return 'soft_rate'
   if (status === 404) return 'not_found'
+  // Before the generic 4xx branch: a gateway HTML page must not be reported
+  // as "the request parameters were wrong".
+  if (isGatewayAuthRejection(status, body)) return 'gateway_auth'
   if (status >= 500) return 'server'
   if (status >= 400) return 'client'
   return 'client'
@@ -303,19 +408,40 @@ export function classifyUpstreamError(status: number, body: string): UpstreamErr
 export function regionOf(domain: string): WorkBuddyRegion {
   const lowered = domain.trim().toLowerCase()
   if (lowered === 'workbuddy.ai' || lowered.endsWith('.workbuddy.ai')) return 'global'
+  if (lowered === 'codebuddy.ai' || lowered.endsWith('.codebuddy.ai')) return 'global'
   return 'cn'
 }
 
+/**
+ * Gateway for a global credential. International tokens are NOT interchangeable
+ * across brand domains: a token issued at `codebuddy.ai` is rejected by the
+ * `workbuddy.ai` gateway (and vice versa), so the base follows the credential's
+ * own domain. Anything unrecognised falls back to `workbuddy.ai`.
+ */
+export function globalBase(domain: string): string {
+  const lowered = domain.trim().toLowerCase()
+  if (lowered === 'codebuddy.ai' || lowered.endsWith('.codebuddy.ai')) return 'https://www.codebuddy.ai'
+  return GLOBAL_BASE
+}
+
+/** CN base for this request: `WORKBUDDY_CN_BASE` when valid, else the region default. */
+function cnBaseOr(fallback: string): string {
+  const value = process.env[WORKBUDDY_CN_BASE_ENV]
+  if (typeof value !== 'string' || value.trim() === '') return fallback
+  const resolved = resolveCnGateway(value)
+  return resolved.ok ? resolved.base : fallback
+}
+
 function chatBase(credential: WorkBuddyCredential): string {
-  return regionOf(credential.domain) === 'global' ? GLOBAL_BASE : CN_CHAT_BASE
+  return regionOf(credential.domain) === 'global' ? globalBase(credential.domain) : cnBaseOr(CN_CHAT_BASE)
 }
 
 function billingBase(credential: WorkBuddyCredential): string {
-  return regionOf(credential.domain) === 'global' ? GLOBAL_BASE : CN_BILLING_BASE
+  return regionOf(credential.domain) === 'global' ? globalBase(credential.domain) : cnBaseOr(CN_BILLING_BASE)
 }
 
 function originReferer(credential: WorkBuddyCredential): string {
-  return regionOf(credential.domain) === 'global' ? GLOBAL_BASE : CN_BILLING_BASE
+  return regionOf(credential.domain) === 'global' ? globalBase(credential.domain) : CN_BILLING_BASE
 }
 
 /** Language the signed-in account's region speaks, for the Accept-Language header. */
@@ -362,6 +488,7 @@ function commonHeaders(credential: WorkBuddyCredential): Record<string, string> 
 
 /** Chat request headers, including the X-No-* conventions the official CLI uses. */
 function chatHeaders(credential: WorkBuddyCredential, device: WorkBuddyDeviceHeaders = {}): Record<string, string> {
+  const conversationRequestId = randomUUID()
   const headers: Record<string, string> = {
     ...commonHeaders(credential),
     'Content-Type': 'application/json',
@@ -371,11 +498,23 @@ function chatHeaders(credential: WorkBuddyCredential, device: WorkBuddyDeviceHea
       ? { 'X-No-Enterprise-Id': '1' }
       : { 'X-Enterprise-Id': credential.enterpriseId },
     ...credential.domain === '' ? { 'X-No-Department-Info': '1' } : { 'X-Domain': credential.domain },
-    'X-Product': 'SaaS',
-    // 会话身份三连：国际网关在 11128 之外的第二道闸（上游 issue #66）——缺了
-    // 直接答 "conversation id missing"。官方客户端每次请求现生成一组 id，
-    // 这里同样每次现生成（连字符 v4 实测可过）。
-    ...conversationHeaders(),
+    // 归属头（上游 5.43 的 balanced 档，P1 身份统一）：Name / Type / Product 同值
+    // `WorkBuddy`，补 X-Agent-Purpose 与 X-IDE-Version。官方客户端不会一边说
+    // 自己是 WorkBuddy、一边说自己是 CLI（旧版 X-Product: SaaS + 混搭 IDE 头）。
+    'X-Agent-Purpose': 'conversation',
+    'X-IDE-Name': ATTRIBUTION_CLIENT_NAME,
+    'X-IDE-Type': ATTRIBUTION_CLIENT_NAME,
+    'X-IDE-Version': APP_VERSION,
+    'X-Product': ATTRIBUTION_CLIENT_NAME,
+    // 会话身份：X-Conversation-ID / -Request-ID / -Message-ID 每请求现生成；
+    // X-Root-Request-ID 与 -Request-ID 同值（同一事实的第二个名字，后台聚合读这族）。
+    'X-Conversation-ID': randomUUID(),
+    'X-Conversation-Request-ID': conversationRequestId,
+    'X-Root-Request-ID': conversationRequestId,
+    'X-Conversation-Message-ID': randomUUID(),
+    // 隐私声明头：官方客户端每轮对话都带，`true` = 这段对话不用于改进模型。
+    // 默认 fail-closed 发 `true`；只随 chat 家族与 billing 发，refresh/目录读取不带。
+    'X-Private-Data': PRIVATE_DATA_DEFAULT,
   }
   // 风控闸门头：官方客户端的 chat 请求都带（上游实测，来源 B 的 D1/D5）。
   // 刻意不放进 `commonHeaders`——refresh 也用它，而 refresh 是整条链路里唯一
@@ -385,15 +524,6 @@ function chatHeaders(credential: WorkBuddyCredential, device: WorkBuddyDeviceHea
   // 设备标识对（虚拟派生档）：只进 chat / billing 两族；refresh 与目录读取不加。
   Object.assign(headers, device)
   return headers
-}
-
-/** Fresh per-request conversation identity, as the official client sends. */
-function conversationHeaders(): Record<string, string> {
-  return {
-    'X-Conversation-ID': randomUUID(),
-    'X-Conversation-Request-ID': randomUUID(),
-    'X-Conversation-Message-ID': randomUUID(),
-  }
 }
 
 /** Refresh-endpoint headers; X-Refresh-Token appears here and nowhere else. */
@@ -433,21 +563,25 @@ function billingHeaders(credential: WorkBuddyCredential, device: WorkBuddyDevice
     headers['X-Tenant-Id'] = credential.enterpriseId
   }
   if (credential.domain !== '') headers['X-Domain'] = credential.domain
+  // 归属头与 chat 同源（上游 5.43 balanced 档）：同一个客户端这个说法要在两条路径上都成立。
+  headers['X-Agent-Purpose'] = 'conversation'
+  headers['X-IDE-Name'] = ATTRIBUTION_CLIENT_NAME
+  headers['X-IDE-Type'] = ATTRIBUTION_CLIENT_NAME
+  headers['X-IDE-Version'] = APP_VERSION
+  headers['X-Product'] = ATTRIBUTION_CLIENT_NAME
   // 设备标识对与 chat 同源：同一个客户端这个说法要在两条路径上都成立。
   Object.assign(headers, device)
   return headers
 }
 
-/** Parse the billing host's `EndTime` (`YYYY-MM-DD HH:mm:ss` or epoch) into ms; undefined when absent. */
-function parseBillingEndTime(value: unknown): { endTimeMs?: number } {
-  if (typeof value === 'number' && value > 0) {
-    return { endTimeMs: value > 1e12 ? value : value * 1000 }
+/** Parse a billing timestamp (`YYYY-MM-DD HH:mm:ss`, ISO, or epoch) into ms; undefined when absent/unparsable. */
+function parseBillingTime(value: unknown): number | undefined {
+  if (typeof value === 'number' && value > 0) return value > 1e12 ? value : value * 1000
+  if (typeof value === 'string' && value.trim() !== '') {
+    const parsed = Date.parse(value.trim().replace(' ', 'T'))
+    if (!Number.isNaN(parsed)) return parsed
   }
-  if (typeof value === 'string' && value !== '') {
-    const parsed = Date.parse(value.replace(' ', 'T'))
-    if (!Number.isNaN(parsed)) return { endTimeMs: parsed }
-  }
-  return {}
+  return undefined
 }
 
 /**
@@ -541,6 +675,13 @@ async function readEnvelope(response: Response): Promise<Envelope> {
   try {
     parsed = JSON.parse(text)
   } catch {
+    // Gateway (openresty/APISIX) edge refusal arrives as an HTML page, not a
+    // business envelope. Classify it as `gateway_auth` instead of a generic
+    // "non-JSON" throw so callers can tell an edge refusal from a parameter
+    // or protocol problem (and never read it as a credential revocation).
+    if (isGatewayAuthRejection(response.status, text)) {
+      throw new Error(`workbuddy upstream gateway_auth (http ${response.status}): refused at the edge before the business API`)
+    }
     throw new Error(`workbuddy upstream returned non-JSON (http ${response.status}): ${text.slice(0, 160)}`)
   }
   if (typeof parsed !== 'object' || parsed === null) {
@@ -698,6 +839,7 @@ export class WorkBuddyUpstreamClient {
     const outcome: WorkBuddyRefreshOutcome = { accessToken }
     if (typeof data['refreshToken'] === 'string' && data['refreshToken'] !== '') outcome.refreshToken = data['refreshToken']
     if (typeof data['expiresIn'] === 'number' && data['expiresIn'] > 0) outcome.expiresInSec = data['expiresIn']
+    if (typeof data['refreshExpiresIn'] === 'number' && data['refreshExpiresIn'] > 0) outcome.refreshExpiresInSec = data['refreshExpiresIn']
     if (typeof data['domain'] === 'string' && data['domain'] !== '') outcome.domain = data['domain']
     return outcome
   }
@@ -815,8 +957,60 @@ export class WorkBuddyUpstreamClient {
     return parseCatalogDocument(data)
   }
 
-  /** POST the billing endpoint for the aggregated remaining credit. */
+  /**
+   * Enterprise accounts read a different endpoint: the personal endpoint
+   * answers 200 with an empty list for an enterprise member. The enterprise
+   * table is `/billing/meter/get-enterprise-user-usage` (no `/v2` prefix) and
+   * returns `{credit, limitNum, cycleResetTime}`: what REMAINS is
+   * `limitNum - credit`.
+   */
+  private async fetchEnterpriseCredits(credential: WorkBuddyCredential): Promise<WorkBuddyCredits | undefined> {
+    const response = await fetch(`${billingBase(credential)}/billing/meter/get-enterprise-user-usage`, {
+      method: 'POST',
+      headers: billingHeaders(credential, await this.devicePair(credential)),
+      body: JSON.stringify({}),
+      signal: AbortSignal.timeout(JSON_TIMEOUT_MS),
+    })
+    const envelope = await readEnvelope(response)
+    if (!response.ok || envelope.code !== 0) throw envelopeError(response.status, envelope)
+    const wrapper = typeof envelope.data === 'object' && envelope.data !== null
+      ? envelope.data as Record<string, unknown>
+      : {}
+    const inner = typeof wrapper['Data'] === 'object' && wrapper['Data'] !== null
+      ? wrapper['Data'] as Record<string, unknown>
+      : wrapper
+    const limit = typeof inner['limitNum'] === 'number' && Number.isFinite(inner['limitNum']) ? inner['limitNum'] : undefined
+    const used = typeof inner['credit'] === 'number' && Number.isFinite(inner['credit']) ? inner['credit'] : undefined
+    if (limit === undefined || used === undefined) return undefined
+    const remain = Math.max(0, limit - used)
+    return {
+      total: remain,
+      accounts: [{
+        packageName: '企业积分',
+        remain,
+        size: limit,
+        monthly: true,
+      }],
+    }
+  }
+
+  /**
+   * POST the billing endpoint for the remaining credit, one row per package.
+   *
+   * Mirrors upstream 5.40.2/5.40.3/5.42.0 (issues #427/#441/#58):
+   *  - only credit-unit packages are model credits (`CapacityUnit` `credits` /
+   *    `credit`, `SubProductCode` containing `resource_points` excluded);
+   *  - `*Precise` string fields carry the fraction the integer fields drop;
+   *  - `CapacityType 4` is a monthly resource (cycle end = refresh point, no
+   *    expiry), everything else is a one-off gift; exhausted/expired gifts are
+   *    dropped.
+   */
   async fetchCredits(credential: WorkBuddyCredential): Promise<WorkBuddyCredits> {
+    if (credential.enterpriseId !== undefined && credential.enterpriseId !== '') {
+      const enterprise = await this.fetchEnterpriseCredits(credential)
+      if (enterprise !== undefined) return enterprise
+      throw new Error('workbuddy upstream enterprise credit: no readable balance in the response')
+    }
     const now = new Date()
     const format = (date: Date): string => [
       date.getFullYear().toString().padStart(4, '0'),
@@ -854,25 +1048,47 @@ export class WorkBuddyUpstreamClient {
     const rawAccounts = Array.isArray(inner['Accounts']) ? inner['Accounts'] : []
     const accounts: WorkBuddyCreditAccount[] = []
     let total = 0
+    const nowMs = Date.now()
     for (const raw of rawAccounts) {
       if (typeof raw !== 'object' || raw === null) continue
       const account = raw as Record<string, unknown>
+      const unitRaw = account['CapacityUnit']
+      const hasUnit = typeof unitRaw === 'string' && unitRaw.trim() !== ''
+      const unit = hasUnit ? (unitRaw as string).trim().toLowerCase() : ''
+      const isCreditsUnit = unit === 'credits' || unit === 'credit'
+      const subProductRaw = account['SubProductCode']
+      const isResourcePointsSubProduct = typeof subProductRaw === 'string'
+        && subProductRaw.trim().toLowerCase().includes('resource_points')
+      if (hasUnit ? !isCreditsUnit : isResourcePointsSubProduct) continue
       const numberField = (key: string): number => (typeof account[key] === 'number' ? account[key] as number : 0)
-      const size = numberField('CycleCapacitySize')
-      const cycleRemain = numberField('CycleCapacityRemain')
-      const cycleUsed = numberField('CycleCapacityUsed')
-      const capacityRemain = numberField('CapacityRemain')
-      let remain: number
-      if (size > 0) remain = cycleRemain
-      else if (cycleRemain > 0 || cycleUsed > 0) remain = cycleRemain
-      else remain = capacityRemain
-      if (remain < 0) remain = 0
+      const preciseField = (key: string): number => {
+        const rawPrecise = account[`${key}Precise`]
+        if (typeof rawPrecise === 'string' && rawPrecise !== '') {
+          const parsed = Number.parseFloat(rawPrecise)
+          if (Number.isFinite(parsed)) return parsed
+        }
+        if (typeof rawPrecise === 'number' && Number.isFinite(rawPrecise)) return rawPrecise
+        return numberField(key)
+      }
+      const monthly = numberField('CapacityType') === 4
+      const size = preciseField('CycleCapacitySize') || preciseField('CapacitySize')
+      const hasCycle = account['CycleCapacityRemain'] !== undefined || account['CycleCapacityRemainPrecise'] !== undefined
+      const remainRaw = hasCycle ? preciseField('CycleCapacityRemain') : preciseField('CapacityRemain')
+      const remain = remainRaw < 0 ? 0 : remainRaw
+      const cycleEndMs = parseBillingTime(account['CycleEndTime'])
+      const expiresAtMs = monthly
+        ? undefined
+        : parseBillingTime(account['ExpiredTime']) ?? cycleEndMs ?? parseBillingTime(account['EndTime'])
+      // Drop one-off gifts that are exhausted or already expired; monthly
+      // resources are always kept (they reset every cycle).
+      if (!monthly && (remain <= 0 || (expiresAtMs !== undefined && expiresAtMs <= nowMs))) continue
       total += remain
       accounts.push({
         packageName: typeof account['PackageName'] === 'string' ? account['PackageName'] : '(unnamed)',
         remain,
-        size: size > 0 ? size : numberField('CapacitySize'),
-        ...parseBillingEndTime(account['EndTime']),
+        size,
+        ...(expiresAtMs === undefined ? {} : { endTimeMs: expiresAtMs }),
+        ...(monthly ? { monthly: true } : {}),
       })
     }
     return { total, accounts }

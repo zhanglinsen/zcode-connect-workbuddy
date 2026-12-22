@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { WorkBuddyUpstreamClient, mergeModelRosters, parseCatalogDocument } from '../src/upstream.ts'
+import { WorkBuddyUpstreamClient, classifyUpstreamError, mergeModelRosters, parseCatalogDocument } from '../src/upstream.ts'
 
 const credential = (domain: string) => ({
   domain,
@@ -212,7 +212,7 @@ test('billing headers identify the same client as chat and match the region lang
   const { calls, restore } = interceptFetch(() => Response.json({ code: 0, data: {} }))
   try {
     const client = new WorkBuddyUpstreamClient()
-    await client.fetchCredits(credential('www.codebuddy.cn'))
+    await client.fetchCredits({ ...credential('www.codebuddy.cn'), enterpriseId: undefined })
     const headers = calls[0].init.headers as HeadersInit
     const h = new Headers(headers)
     // UA 用单段 app 形态（billing 域官方不带 CLI 段），与 chat 的 CLIENT_UA 同人不同声道
@@ -235,3 +235,117 @@ function model(id: string, credits: string) {
     billing: { credits, badges: [] as string[] },
   }
 }
+
+test('classifyUpstreamError reads business codes and gateway edge pages', () => {
+  // 14018 "Credits exhausted" is hard_credit even without a marker match
+  assert.equal(classifyUpstreamError(429, JSON.stringify({ error: { data: { code: 14018, msg: 'done' } } })), 'hard_credit')
+  // 14003 model-scoped throttle is model_busy, not soft_rate
+  assert.equal(classifyUpstreamError(429, JSON.stringify({ code: 14003, msg: 'too many requests' })), 'model_busy')
+  // 11102 retired model id is model_not_found
+  assert.equal(classifyUpstreamError(400, JSON.stringify({ code: 11102, msg: 'service info not found' })), 'model_not_found')
+  // 12153 session dead
+  assert.equal(classifyUpstreamError(401, JSON.stringify({ code: 12153, msg: 'x' })), 'session_dead')
+  // APISIX/openresty HTML 401 is gateway_auth, not client
+  assert.equal(classifyUpstreamError(401, '<html><head><title>401 Authorization Required</title></head><body>openresty</body></html>'), 'gateway_auth')
+  // plain 400 stays client
+  assert.equal(classifyUpstreamError(400, JSON.stringify({ code: 40001, msg: 'bad field' })), 'client')
+})
+
+test('chat sends attribution, root-request and private-data headers; refresh sends none of them', async () => {
+  const { calls, restore } = interceptFetch(({ url }) => {
+    if (String(url).endsWith('/v2/chat/completions')) {
+      return new Response('data: {}\n\n', { status: 200, headers: { 'Content-Type': 'text/event-stream' } })
+    }
+    return Response.json({ code: 0, data: { accessToken: 'renewed' } })
+  })
+  try {
+    const client = new WorkBuddyUpstreamClient()
+    await client.chatStream(credential('www.codebuddy.cn'), '{}')
+    const chat = new Headers(calls[0].init.headers as HeadersInit)
+    assert.equal(chat.get('X-Product'), 'WorkBuddy')
+    assert.equal(chat.get('X-IDE-Name'), 'WorkBuddy')
+    assert.equal(chat.get('X-IDE-Type'), 'WorkBuddy')
+    assert.equal(chat.get('X-Agent-Purpose'), 'conversation')
+    assert.equal(chat.get('X-IDE-Version'), '5.8.3')
+    assert.equal(chat.get('X-Private-Data'), 'true')
+    assert.equal(chat.get('X-Root-Request-ID'), chat.get('X-Conversation-Request-ID'))
+    await client.refreshToken(credential('www.codebuddy.cn'))
+    const refresh = new Headers(calls[1].init.headers as HeadersInit)
+    assert.equal(refresh.get('X-Private-Data'), null)
+    assert.equal(refresh.get('X-Root-Request-ID'), null)
+    assert.equal(refresh.get('X-Product'), null)
+  } finally { restore() }
+})
+
+test('WORKBUDDY_CN_BASE redirects CN requests to an allowlisted host only', async () => {
+  const { calls, restore } = interceptFetch(() => Response.json(catalogBody(['host'])))
+  const previous = process.env['WORKBUDDY_CN_BASE']
+  try {
+    process.env['WORKBUDDY_CN_BASE'] = 'https://wb.tencentbuddy.com'
+    const client = new WorkBuddyUpstreamClient()
+    await client.fetchModels(credential('www.codebuddy.cn'))
+    assert.equal(calls[0].url, 'https://wb.tencentbuddy.com/v3/config')
+    process.env['WORKBUDDY_CN_BASE'] = 'https://wb.tencentbuddy.com.evil.example'
+    await client.fetchModels(credential('www.codebuddy.cn'))
+    assert.equal(calls[1].url, 'https://copilot.tencent.com/v3/config')
+    // Origin/Referer stay on the billing host: they describe the web app, not the socket.
+    assert.equal(headerOf(calls[0].init, 'Origin'), 'https://www.codebuddy.cn')
+  } finally {
+    if (previous === undefined) delete process.env['WORKBUDDY_CN_BASE']
+    else process.env['WORKBUDDY_CN_BASE'] = previous
+    restore()
+  }
+})
+
+test('fetchCredits keeps credit-unit packages, prefers precise values and keeps monthly resources', async () => {
+  const billing = {
+    code: 0,
+    data: {
+      Response: {
+        Data: {
+          Accounts: [
+            { PackageName: 'gift', CapacityUnit: 'credits', CapacityType: 1, CycleCapacitySize: 25, CycleCapacityRemain: 24, CycleCapacityRemainPrecise: '24.61', ExpiredTime: '2099-01-01 00:00:00' },
+            { PackageName: 'bonus', CapacityUnit: 'credit', CapacityType: 1, CapacitySize: 10, CapacityRemain: 10, ExpiredTime: '2099-01-01 00:00:00' },
+            { PackageName: 'points', CapacityUnit: 'point', CapacityType: 1, CapacitySize: 15000, CapacityRemain: 15000, ExpiredTime: '2099-01-01 00:00:00' },
+            { PackageName: 'expired-gift', CapacityUnit: 'credits', CapacityType: 1, CapacitySize: 5, CapacityRemain: 5, ExpiredTime: '2000-01-01 00:00:00' },
+            { PackageName: 'monthly', CapacityUnit: 'credits', CapacityType: 4, CycleCapacitySize: 100, CycleCapacityRemain: 80, CycleEndTime: '2099-02-01 00:00:00' },
+          ],
+        },
+      },
+    },
+  }
+  const { calls, restore } = interceptFetch(() => Response.json(billing))
+  try {
+    const client = new WorkBuddyUpstreamClient()
+    const credits = await client.fetchCredits({ ...credential('www.codebuddy.cn'), enterpriseId: undefined })
+    assert.equal(credits.accounts.length, 3)
+    assert.equal(credits.total, 24.61 + 10 + 80)
+    const gift = credits.accounts.find(row => row.packageName === 'gift')
+    assert.equal(gift?.remain, 24.61)
+    assert.ok(gift?.endTimeMs !== undefined)
+    const monthly = credits.accounts.find(row => row.packageName === 'monthly')
+    assert.equal(monthly?.monthly, true)
+    assert.equal(monthly?.endTimeMs, undefined)
+    assert.equal(calls[0].url, 'https://www.codebuddy.cn/v2/billing/meter/get-user-resource')
+  } finally { restore() }
+})
+
+test('enterprise accounts read the enterprise credit endpoint', async () => {
+  const { calls, restore } = interceptFetch(() => Response.json({ code: 0, data: { credit: 30, limitNum: 200, cycleResetTime: '2026-12-01 00:00:00' } }))
+  try {
+    const client = new WorkBuddyUpstreamClient()
+    const credits = await client.fetchCredits(credential('www.codebuddy.cn'))
+    assert.equal(calls[0].url, 'https://www.codebuddy.cn/billing/meter/get-enterprise-user-usage')
+    assert.equal(credits.total, 170)
+    assert.equal(credits.accounts[0]?.monthly, true)
+  } finally { restore() }
+})
+
+test('global codebuddy.ai credentials use the codebuddy.ai gateway', async () => {
+  const { calls, restore } = interceptFetch(() => Response.json(catalogBody(['x'])))
+  try {
+    const client = new WorkBuddyUpstreamClient()
+    await client.fetchModels(credential('www.codebuddy.ai'))
+    assert.ok(calls.every(call => call.url.startsWith('https://www.codebuddy.ai/')))
+  } finally { restore() }
+})

@@ -5,6 +5,7 @@ import { mkdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { hostIsLoopback, originIsLoopback } from './loopback.ts'
 import { prepareChatBody, normalizeCredits, WorkBuddyUpstreamClient, type WorkBuddyUpstreamModel, type WorkBuddyRegion } from './upstream.ts'
+import { parseUpstreamResetAt } from './probe.ts'
 import { CompletionAccumulator, readSse } from './sse.ts'
 import { packageVersion } from './version.ts'
 import { shapeChatBody, shapeOptionsFromEnv, type ShapeOptions } from './shape.ts'
@@ -33,7 +34,17 @@ export interface BridgeOptions {
   /** 请求体整形参数；默认读 WORKBUDDY_SHAPE_* 环境变量。 */
   shape?: ShapeOptions
 }
-const errorStatus = { hard_credit: 402, soft_rate: 429, session_dead: 401, not_found: 404, server: 502, client: 400 }
+const errorStatus = {
+  hard_credit: 402,
+  soft_rate: 429,
+  model_busy: 429,
+  session_dead: 401,
+  gateway_auth: 401,
+  model_not_found: 502,
+  not_found: 404,
+  server: 502,
+  client: 400,
+}
 const MAX_BODY = 64 * 1024 * 1024
 /** Resends allowed after the upstream's advisory 11128 block. */
 const RESEND_ATTEMPTS = 2
@@ -93,8 +104,25 @@ function responsesErrorType(status: number): string {
   return 'invalid_request_error'
 }
 
-function fail(res: ServerResponse, status: number, code: string, message: string): void {
-  json(res, status, { error: { message, type: responsesErrorType(status), code } })
+function fail(res: ServerResponse, status: number, code: string, message: string, headers: Record<string, string> = {}): void {
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...headers })
+  res.end(JSON.stringify({ error: { message, type: responsesErrorType(status), code } }))
+}
+
+/**
+ * Headers for a `soft_rate` 429 (business code 6004), mirrored from upstream
+ * `dsh-workbuddy-connect` shim: `x-should-retry: false` stops client retry
+ * loops, and `Retry-After` comes from the reset sentence in the upstream body
+ * (the gateway sends no header of its own). No time is invented: an
+ * unparsable message sends no Retry-After.
+ */
+function softRateHeaders(message: string, nowMs = Date.now()): Record<string, string> {
+  const headers: Record<string, string> = { 'x-should-retry': 'false' }
+  const resetAtMs = parseUpstreamResetAt(message)
+  if (resetAtMs !== undefined && resetAtMs > nowMs) {
+    headers['retry-after'] = String(Math.max(1, Math.ceil((resetAtMs - nowMs) / 1000)))
+  }
+  return headers
 }
 
 async function readJson(req: IncomingMessage): Promise<any> {
@@ -305,7 +333,13 @@ export function createBridge(options: BridgeOptions) {
           at: new Date().toISOString(), region, model: realModelId,
           kind: result.kind, status: result.status, upstream: detail, chat,
         })
-        fail(res, errorStatus[result.kind], result.kind, `WorkBuddy ${region} rejected the request (${result.kind}, HTTP ${result.status})`); return
+        fail(
+          res,
+          errorStatus[result.kind],
+          result.kind,
+          `WorkBuddy ${region} rejected the request (${result.kind}, HTTP ${result.status})`,
+          result.kind === 'soft_rate' ? softRateHeaders(String(result.message ?? '')) : {},
+        ); return
       }
       if (!result.response.body || !result.response.headers.get('content-type')?.includes('text/event-stream')) {
         await result.response.body?.cancel()

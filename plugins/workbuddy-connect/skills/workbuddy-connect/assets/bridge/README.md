@@ -2,9 +2,10 @@
 
 > **关于本仓库**：这是 [luoxh8/workbuddy-connect](https://github.com/luoxh8/workbuddy-connect)
 > 的个人 fork，上游代码按 MIT 协议保留原作者署名（见 `LICENSE` / `NOTICE.md`）。
-> 本 fork 的唯一改动是补充了「WorkBuddy 5.12.x 版本化安装导致 `signed-out` 误报」的排错说明
-> （见下方对应章节），并把仓库地址指向本 fork。桥接功能代码与上游一致，未新增账号池、
-> 设备指纹等功能。
+> 本 fork 在补充「WorkBuddy 5.12.x 版本化安装导致 `signed-out` 误报」排错说明的基础上，
+> 陆续加入了 account pool、虚拟设备指纹、global 支持、模型显示别名（`模型名 · x倍率`）
+> 等改动，并从上游 `dsh-workbuddy-connect` 同步了错误分类、积分读取、CN 网关覆盖等修复；
+> 功能细节与版本历史见 `CHANGELOG.md`。
 
 [![npm](https://img.shields.io/npm/v/workbuddy-connect.svg)](https://www.npmjs.com/package/workbuddy-connect)
 [![license](https://img.shields.io/npm/l/workbuddy-connect.svg)](LICENSE)
@@ -444,6 +445,7 @@ node src/cli.ts status
 | `WORKBUDDY_SHAPE_IMAGE_QUALITY` | `3` | ffmpeg `-q:v`，越小越清晰也越大 |
 | `WORKBUDDY_SHAPE_IMAGE_MAX` | `262144`（256 KiB） | 单张超过这个字节数才重编码 |
 | `WORKBUDDY_SHAPE_FFMPEG` | 自动探测 | ffmpeg 可执行文件路径 |
+| `WORKBUDDY_CN_BASE` | 空（用 `copilot.tencent.com`） | 国内区网关主机覆盖；只接受官方 CN 白名单主机（`copilot.tencent.com` / `*.tencentbuddy.com` / `*.workbuddy.cn` / `*.codebuddy.cn`），必须 https；chat、billing、目录读取都跟随；`Origin`/`Referer` 仍用 billing 主机 |
 
 > 这与 `openfilm-fix` 那个独立代理不是同一件事：那个代理服务的是 **OpenFilm → DeepSeek**
 > 这条链路（不经过本桥），本节的整形服务的是**任何客户端 → 本桥 → WorkBuddy**。两者互不替代。
@@ -469,6 +471,22 @@ node src/cli.ts status
 WorkBuddy 5.13+ 在 Windows 上也把实时认证文件迁到了 `~/.workbuddy/auth/`；本 fork 的自适应探针
 现在与 macOS 一致先读它再回落 `AppData`，所以重新登录后**无需任何配置**。若 `accounts` 仍显示
 旧账号，删掉 `%USERPROFILE%\.workbuddy-connect\workbuddy-<region>-auth.json` 再重试。
+
+**CN 请求返回 `401` + openresty / APISIX HTML 页面？** 这是网关边缘拒绝（响应体是 HTML 而不是业务 JSON），
+上游把它单列为 `gateway_auth`，**不**当作"凭据已吊销"的结论：同一个 token 可能在别的路由上仍是 200，
+匿名请求也会拿到逐字节相同的页面。先确认 Credential 文件是不是桌面端当前在用的那份（`accounts`
+里看 domain/expiry），再看是不是某个 CN 主机被网络按 SNI 拦截——可以用 `WORKBUDDY_CN_BASE`
+指到白名单里的另一台同构主机（例如 `https://wb.tencentbuddy.com`）重试。若换主机仍是同样的边缘 401，
+再考虑在桌面端重新登录或切换账号。
+
+**模型调用返回 `model_busy` / `model_not_found`？** `model_busy` 是业务码 `14003`（模型级限流，不是账号限流），
+上游建议换一个不忙的模型；`model_not_found` 是业务码 `11102`（该模型 id 已退役），目录缓存可能还留着旧 id，
+重跑一次 `install` 刷新目录即可。桥不会因为这两类错误换号。
+
+**模型调用返回 `soft_rate`（429）？** 上游限流（业务码 6004）。若上游在错误体里写了重置时间（如
+`将在 … UTC+8 重置` / `will reset at … UTC+8`），桥会把 `Retry-After` 换算成秒数并附带
+`x-should-retry: false` 返回给客户端；解析不出时间时不编造。账号积分耗尽（业务码 `14018`
+"Credits exhausted"）会被归为 `hard_credit`（402），不是限流。
 
 **模型存在但调用失败？** 目录可见不代表每个模型都已验证。检查自己账号的权限、积分和网络；服务端限流或更新也可能导致失败。
 

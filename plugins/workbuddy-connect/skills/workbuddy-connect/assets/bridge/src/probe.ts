@@ -170,3 +170,55 @@ export async function probeModel(options: {
 
   return { validation: 'validating', efforts: accepted, requests }
 }
+
+/**
+ * The `<timestamp> UTC±N` core of the upstream's reset sentence.
+ *
+ * Shared by both spellings so the two can never drift into accepting different
+ * timestamps: the offset handling and the calendar round-trip check below are
+ * what make a parsed value trustworthy.
+ */
+const RESET_STAMP
+  = String.raw`(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})\s*UTC\s*([+-])(\d{1,2})(?::?(\d{2}))?`
+
+/** Chinese gateway reset sentence, measured on a live 429 (code 6004). */
+const UPSTREAM_RESET_PATTERN_ZH
+  = new RegExp('将在?\\s*' + RESET_STAMP + '[\\s\\S]*?重置', 'u')
+
+/** International gateway reset sentence ("your usage will reset at … UTC+8"). */
+const UPSTREAM_RESET_PATTERN_EN
+  = new RegExp('(?:reset|resets|refresh|refreshes)\\s+(?:at|on)\\s+' + RESET_STAMP, 'iu')
+
+/**
+ * Parse the reset time out of an upstream failure message.
+ *
+ * Returns epoch ms, or undefined when the message names no parsable time — the
+ * caller must then say "the upstream gave no time", never invent one. The
+ * stated UTC offset is honoured, not assumed: components are assembled with
+ * `Date.UTC` and the offset subtracted, correct on every host regardless of its
+ * own zone. Whole-second resolution is what the upstream prints.
+ */
+export function parseUpstreamResetAt(message: string): number | undefined {
+  const match = UPSTREAM_RESET_PATTERN_ZH.exec(message)
+    ?? UPSTREAM_RESET_PATTERN_EN.exec(message)
+  if (match === null) return undefined
+  const [, year, month, day, hour, minute, second, sign, offsetHours, offsetMinutes] = match
+  const offsetTotalMinutes
+    = (sign === '-' ? -1 : 1) * (Number(offsetHours) * 60 + Number(offsetMinutes ?? '0'))
+  const utcMs = Date.UTC(
+    Number(year), Number(month) - 1, Number(day),
+    Number(hour), Number(minute), Number(second),
+  )
+  // `Date.UTC` normalizes overflow instead of failing, so reject nonsense.
+  const parsed = new Date(utcMs)
+  if (parsed.getUTCFullYear() !== Number(year)
+    || parsed.getUTCMonth() !== Number(month) - 1
+    || parsed.getUTCDate() !== Number(day)
+    || parsed.getUTCHours() !== Number(hour)
+    || parsed.getUTCMinutes() !== Number(minute)
+    || parsed.getUTCSeconds() !== Number(second)) {
+    return undefined
+  }
+  if (Math.abs(offsetTotalMinutes) > 14 * 60) return undefined
+  return utcMs - offsetTotalMinutes * 60_000
+}

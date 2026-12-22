@@ -42,6 +42,7 @@ export interface WorkBuddyRefreshOutcome {
   accessToken: string
   refreshToken?: string
   expiresInSec?: number
+  refreshExpiresInSec?: number
   domain?: string
 }
 
@@ -178,7 +179,11 @@ export function parseWorkBuddyAuth(text: string): WorkBuddyCredential | undefine
 /** Region decision shared with the standalone upstream module. */
 export function regionOf(domain: string): WorkBuddyRegion {
   const normalized = domain.trim().toLowerCase()
-  return normalized === 'workbuddy.ai' || normalized.endsWith('.workbuddy.ai') ? 'global' : 'cn'
+  // Both international brand domains belong to the global region: the desktop
+  // app signs in at workbuddy.ai, the CodeBuddy CLI at codebuddy.ai.
+  if (normalized === 'workbuddy.ai' || normalized.endsWith('.workbuddy.ai')) return 'global'
+  if (normalized === 'codebuddy.ai' || normalized.endsWith('.codebuddy.ai')) return 'global'
+  return 'cn'
 }
 
 /**
@@ -285,11 +290,18 @@ export class RegionCredentialStore {
     }
     try {
       const refreshed = await this.refresh(credential)
+      const nowMs = Date.now()
       const refreshedCredential: WorkBuddyCredential = {
         ...credential,
         accessToken: refreshed.accessToken,
         ...(refreshed.refreshToken === undefined ? {} : { refreshToken: refreshed.refreshToken }),
-        expiresAtMs: refreshed.expiresInSec === undefined ? credential.expiresAtMs : Date.now() + refreshed.expiresInSec * 1000,
+        expiresAtMs: refreshed.expiresInSec === undefined ? credential.expiresAtMs : nowMs + refreshed.expiresInSec * 1000,
+        // #402: the refresh endpoint rotates the refresh token too; keeping the
+        // previous expiry left every refreshed credential claiming a stale
+        // refresh-token expiry.
+        ...(refreshed.refreshExpiresInSec === undefined
+          ? {}
+          : { refreshExpiresAtMs: nowMs + refreshed.refreshExpiresInSec * 1000 }),
         source: 'cache',
       }
       const now = await this.currentAnchored()
@@ -298,6 +310,13 @@ export class RegionCredentialStore {
       // current desktop state from scratch; never return or cache the old token.
       if (now === undefined) throw this.signedOutError()
       if (now.account !== start.account) return this.resolve()
+      // A fresher login for the SAME account (new token pair, later expiry)
+      // supersedes this in-flight refresh: do not hand back the stale refresh
+      // result or overwrite the newer cache with it.
+      if (now.credential.accessToken !== credential.accessToken
+        && now.credential.expiresAtMs > credential.expiresAtMs) {
+        return now.credential
+      }
       // The desktop identity wins over any stale cached profile details.
       const next: WorkBuddyCredential = {
         ...refreshedCredential,

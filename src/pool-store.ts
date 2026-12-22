@@ -101,13 +101,19 @@ export class WorkBuddyPoolStore {
   get file(): string { return this.path }
 }
 
-/** 上游错误类别 → 池探测结论。400 一类客户端错误不属于账号问题，映射为 undefined。 */
+/** 上游错误类别 → 池探测结论。请求/模型级错误不属于账号问题，映射为 undefined。 */
 export function probeOutcomeOf(kind: string): WorkBuddyPoolProbeOutcome | undefined {
   switch (kind) {
     case 'soft_rate': return 'rate-limited'
     case 'hard_credit': return 'out-of-credit'
     case 'session_dead': return 'credential-rejected'
     case 'server': return 'server'
+    // model_busy（14003 模型级限流）、model_not_found（11102 已退役模型 id）、
+    // gateway_auth（边缘 HTML 401，不证明凭据吊销）、not_found、client：
+    // 换号解决不了，也不该给现任账号记一次账号级结论。
+    case 'model_busy':
+    case 'model_not_found':
+    case 'gateway_auth':
     case 'not_found':
     case 'client': return undefined
     default: return undefined
