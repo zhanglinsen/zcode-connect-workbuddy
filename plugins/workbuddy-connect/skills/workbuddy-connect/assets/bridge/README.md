@@ -371,6 +371,20 @@ node "$BRIDGE\src\cli.ts" accounts
   不覆盖 ZCode 或 WorkBuddy 的登录文件。
 - 运行目录含私密数据，**不要打包给别人或提交 Git**。本仓库、插件和发布包不含任何凭据。
 
+### 桌面登录缺失时的只读回退：dsh 插件 vault
+
+如果本机同时装了 dsh 的 `dsh-connect-workbuddy` 插件，它会在 `~/.dsh/workbuddy-vault/<region>/`
+（或 `$DSH_HOME` 下）为每个账号维护一份凭据。WorkBuddy 桌面端注销（`~/.workbuddy/auth/`
+下有 `*.logged-out` 标记）或迁移后桌面文件读不到时，桥会**只读**地从这份 vault 里挑一个
+可用账号继续服务（优先 dsh 当前的 rotation 账号，其次积分多、到期晚的）：
+
+- 桥**绝不刷新** dsh vault 里的凭据——刷新会轮换 refresh token、把 dsh 插件自己踢下线；
+  过期或没有可用账号时桥就报未登录。
+- `~/.workbuddy/auth/` 出现 `*.migrated` / `*.logged-out` 标记后，桥不再回落到旧的
+  `AppData\...\CodeBuddyExtension\Data\Public\auth` 副本（那份文件在 5.13+ 迁移后是冻结的，
+  回落它会让桥拿着已吊销的旧 token 误报 signed-in）。
+- 桌面端重新登录后，桥仍优先用桌面登录（桌面锚定语义不变）。
+
 ## 账号池与自动签到（可选，默认关）
 
 WorkBuddy 每次重新登录都会把当前认证文件另存一份备份，于是同一台机器的认证目录里可能

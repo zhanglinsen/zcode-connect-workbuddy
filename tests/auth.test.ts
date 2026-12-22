@@ -180,3 +180,58 @@ test('status returns account state without access or refresh tokens', async () =
     assert.equal(JSON.stringify(status).includes('refresh-alice'), false)
   } finally { await rm(f.root, { recursive: true, force: true }) }
 })
+
+test('a migrated/logged-out live dir drops legacy AppData candidates', async () => {
+  const { mkdir } = await import('node:fs/promises')
+  const { filterSupersededDesktopCandidates } = await import('../src/auth.ts')
+  const f = await fixture()
+  try {
+    const liveDir = join(f.root, '.workbuddy', 'auth')
+    const legacy = join(f.root, 'AppData', 'Local', 'CodeBuddyExtension', 'Data', 'Public', 'auth', 'workbuddy-desktop.info')
+    await mkdir(liveDir, { recursive: true })
+    const live = join(liveDir, 'workbuddy-desktop.info')
+    // no marker yet: both candidates stay
+    assert.deepEqual(filterSupersededDesktopCandidates('cn', [live, legacy]), [live, legacy])
+    // migration marker: only the live path remains
+    await writeFile(join(liveDir, 'workbuddy-desktop.info.migrated'), '{}')
+    assert.deepEqual(filterSupersededDesktopCandidates('cn', [live, legacy]), [live])
+    // logged-out marker alone also supersedes the legacy copy
+    await rm(join(liveDir, 'workbuddy-desktop.info.migrated'))
+    await writeFile(join(liveDir, 'workbuddy-desktop.info.logged-out'), 'marker')
+    assert.deepEqual(filterSupersededDesktopCandidates('cn', [live, legacy]), [live])
+  } finally { await rm(f.root, { recursive: true, force: true }) }
+})
+
+test('when the desktop login is gone, the store falls back read-only to the dsh vault and never refreshes it', async () => {
+  const { mkdir } = await import('node:fs/promises')
+  const f = await fixture()
+  try {
+    // live auth dir exists but is signed out (no desktop file at all)
+    await mkdir(join(f.root, '.workbuddy', 'auth'), { recursive: true })
+    const vaultDir = join(f.root, '.dsh', 'workbuddy-vault', 'cn')
+    await mkdir(vaultDir, { recursive: true })
+    await writeFile(join(vaultDir, 'acc-a.json'), JSON.stringify({
+      version: 1, owner: 'plugin',
+      auth: { accessToken: 'vault-token', refreshToken: 'vault-refresh', expiresAt: Math.floor(Date.now() / 1000) + 86400, domain: 'www.codebuddy.cn' },
+      account: { uid: 'vault-uid', nickname: 'Vault Nick' },
+    }))
+    let refreshCalls = 0
+    const store = new RegionCredentialStore({
+      region: 'cn', stateDir: f.state, desktopPath: join(f.root, 'missing-desktop.info'),
+      dshVaultFallback: true,
+      refresh: async () => { refreshCalls += 1; return { accessToken: 'should-not-refresh' } },
+    })
+    // Point the vault reader at the temp tree via DSH_HOME.
+    const previous = process.env['DSH_HOME']
+    process.env['DSH_HOME'] = join(f.root, '.dsh')
+    try {
+      const resolved = await store.resolve()
+      assert.equal(resolved.accessToken, 'vault-token')
+      assert.equal(resolved.source, 'dsh-vault')
+      assert.equal(refreshCalls, 0, 'vault credentials must never be refreshed')
+    } finally {
+      if (previous === undefined) delete process.env['DSH_HOME']
+      else process.env['DSH_HOME'] = previous
+    }
+  } finally { await rm(f.root, { recursive: true, force: true }) }
+})

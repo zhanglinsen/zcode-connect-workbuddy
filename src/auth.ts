@@ -4,11 +4,13 @@
  */
 
 import { createHash } from 'node:crypto'
+import { existsSync } from 'node:fs'
 import { stat } from 'node:fs/promises'
 import { homedir, release } from 'node:os'
 import { basename, dirname, join, posix } from 'node:path'
 import { readJsonFile, writeJsonAtomic } from './storage.ts'
 import { unwrapEncryptedFields } from './wbaes.ts'
+import { rankDshVaultAccounts, readDshPoolMeta, readDshVaultAccounts } from './dsh-vault.ts'
 
 /**
  * Read a desktop auth document, decrypting sealed fields when WorkBuddy
@@ -34,8 +36,13 @@ export interface WorkBuddyCredential {
   uid: string
   enterpriseId?: string
   nickname?: string
-  /** The active desktop file always anchors use of a cached credential. */
-  source: 'desktop' | 'cache'
+  /**
+   * Where this credential came from: the WorkBuddy desktop auth file, the
+   * bridge's own refresh cache, or the read-only dsh plugin vault fallback
+   * (used when the desktop app is signed out; dsh vault credentials are NEVER
+   * refreshed by this bridge).
+   */
+  source: 'desktop' | 'cache' | 'dsh-vault'
 }
 
 export interface WorkBuddyRefreshOutcome {
@@ -64,6 +71,13 @@ export interface RegionCredentialStoreOptions {
   stateDir: string
   refresh: (credential: WorkBuddyCredential) => Promise<WorkBuddyRefreshOutcome>
   refreshMarginMs?: number
+  /**
+   * When the WorkBuddy desktop login is missing (signed out / migrated away),
+   * fall back to the sibling dsh plugin's read-only credential vault
+   * (`~/.dsh/workbuddy-vault/<region>`). Defaults to true unless `desktopPath`
+   * was explicitly supplied. Vault credentials are NEVER refreshed here.
+   */
+  dshVaultFallback?: boolean
 }
 
 interface CacheDocument {
@@ -141,6 +155,37 @@ export function defaultDesktopAuthCandidates(
 function expiryToMs(value: unknown): number {
   if (typeof value !== 'number' || value <= 0) return 0
   return value > 1e12 ? value : value * 1000
+}
+
+/**
+ * Whether the live auth directory carries a marker proving the legacy AppData
+ * copies are frozen: `workbuddy-desktop*.info.migrated` (5.13+ migration) or
+ * `workbuddy-desktop*.info.logged-out` (desktop signed out after the migration).
+ * Once either exists, falling back to the old copy would resurrect a revoked
+ * login instead of reporting the real signed-out state.
+ */
+function liveDirSupersedesLegacy(region: WorkBuddyRegion, liveDir: string): boolean {
+  for (const suffix of ['.migrated', '.logged-out']) {
+    if (existsSync(join(liveDir, `${FILE_BY_REGION[region]}${suffix}`))) return true
+  }
+  return false
+}
+
+/**
+ * Drop legacy AppData candidates once the live `~/.workbuddy/auth` directory
+ * carries a migration or logged-out marker (see {@link liveDirSupersedesLegacy}).
+ * Exported for tests; pure apart from the marker probe.
+ */
+export function filterSupersededDesktopCandidates(
+  region: WorkBuddyRegion,
+  candidates: readonly string[],
+): string[] {
+  if (candidates.length < 2) return [...candidates]
+  const live = candidates[0]!
+  const liveDir = dirname(live)
+  const normalized = liveDir.replaceAll('\\', '/')
+  if (!normalized.endsWith('.workbuddy/auth')) return [...candidates]
+  return liveDirSupersedesLegacy(region, liveDir) ? [live] : [...candidates]
 }
 
 function optionalString(value: unknown): string | undefined {
@@ -243,6 +288,17 @@ export class RegionCredentialStore {
   cacheFile(): string { return this.path }
   desktopCandidates(): string[] { return this.desktopPath === undefined ? defaultDesktopAuthCandidates(this.options.region) : [this.desktopPath] }
 
+  /**
+   * Candidates minus legacy AppData copies once the live `~/.workbuddy/auth`
+   * directory proves they are frozen (migration marker or a logged-out marker).
+   * Without this, a migrated machine whose desktop app signed out keeps
+   * resolving the stale pre-migration copy and reports "signed-in" with a
+   * revoked token.
+   */
+  private effectiveDesktopCandidates(): string[] {
+    return filterSupersededDesktopCandidates(this.options.region, this.desktopCandidates())
+  }
+
   /** Current credential without refresh. A missing desktop login means signed out. */
   async current(): Promise<WorkBuddyCredential | undefined> {
     return (await this.currentAnchored())?.credential
@@ -251,6 +307,10 @@ export class RegionCredentialStore {
   async resolve(): Promise<WorkBuddyCredential> {
     const current = await this.currentAnchored()
     if (current === undefined) throw this.signedOutError()
+    // dsh-vault fallback credentials belong to the dsh plugin: never refresh
+    // them (a refresh rotates the pair and signs dsh out). Expired ones are
+    // simply skipped when picking the vault account.
+    if (current.credential.source === 'dsh-vault') return current.credential
     if (current.credential.expiresAtMs > Date.now() + this.margin) return current.credential
     // Credentials without a uid cannot be safely tied to a durable cache. They
     // still refresh for this call, but are deliberately not shared or persisted.
@@ -349,7 +409,7 @@ export class RegionCredentialStore {
     const warm = await this.readWarmCredential()
     if (warm !== undefined) return warm
     const desktop = await this.readDesktop()
-    if (desktop === undefined || regionOf(desktop.domain) !== this.options.region) return undefined
+    if (desktop === undefined || regionOf(desktop.domain) !== this.options.region) return this.readDshVaultFallback()
     const account = accountFingerprint(this.options.region, desktop)
     if (account === undefined) return { desktop, credential: desktop }
     const cached = await this.readCache(account)
@@ -371,9 +431,32 @@ export class RegionCredentialStore {
     return { desktop, account, credential }
   }
 
+  /**
+   * Read-only fallback to the dsh plugin's credential vault when the WorkBuddy
+   * desktop login is absent. Picks the best usable account (dsh's current
+   * rotation account first, then most credits). NEVER refreshes or writes
+   * anything: the vault belongs to dsh.
+   */
+  private async readDshVaultFallback(): Promise<{ desktop: WorkBuddyCredential, account: string, credential: WorkBuddyCredential } | undefined> {
+    const enabled = this.options.dshVaultFallback ?? (this.desktopPath === undefined)
+    if (!enabled) return undefined
+    const accounts = await readDshVaultAccounts(this.options.region)
+    if (accounts.length === 0) return undefined
+    const meta = await readDshPoolMeta(this.options.region)
+    const ranked = rankDshVaultAccounts(accounts, meta)
+    const chosen = ranked.find(entry => entry.credential.expiresAtMs > Date.now() + 30_000)
+    if (chosen === undefined) return undefined
+    const account = accountFingerprint(this.options.region, chosen.credential) ?? chosen.id
+    return {
+      desktop: { ...EMPTY_CREDENTIAL, uid: chosen.credential.uid, domain: chosen.credential.domain, nickname: chosen.credential.nickname },
+      account,
+      credential: chosen.credential,
+    }
+  }
+
   private async readDesktop(): Promise<WorkBuddyCredential | undefined> {
     const { readFile } = await import('node:fs/promises')
-    for (const path of this.desktopCandidates()) {
+    for (const path of this.effectiveDesktopCandidates()) {
       try {
         const text = await readFile(path, 'utf8')
         // WorkBuddy 5.6.2+ seals tokens as AES-GCM envelopes; unwrap them
@@ -401,7 +484,7 @@ export class RegionCredentialStore {
 
   /** Diagnostic only; true if any region candidate is a file. */
   async desktopFilePresent(): Promise<boolean> {
-    for (const path of this.desktopCandidates()) {
+    for (const path of this.effectiveDesktopCandidates()) {
       try { if ((await stat(path)).isFile()) return true } catch (error: unknown) {
         if ((error as NodeJS.ErrnoException | undefined)?.code !== 'ENOENT') throw error
       }
@@ -419,7 +502,7 @@ export class RegionCredentialStore {
    */
   private async readWarmCredential(): Promise<{ desktop: WorkBuddyCredential, account: string, credential: WorkBuddyCredential } | undefined> {
     const { readFile } = await import('node:fs/promises')
-    for (const path of this.desktopCandidates()) {
+    for (const path of this.effectiveDesktopCandidates()) {
       let document: Record<string, unknown>
       try { document = JSON.parse(await readFile(path, 'utf8')) as Record<string, unknown> } catch (error: unknown) {
         if ((error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') continue

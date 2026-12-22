@@ -2,6 +2,41 @@
 
 按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 组织，版本号遵循 [SemVer](https://semver.org/lang/zh-CN/)。
 
+## [2.10.0] - 2026-12-22
+
+**桌面登录缺失时只读回退到 dsh 插件 vault**：WorkBuddy 桌面端注销/迁移后，桥不再死抱旧
+AppData 副本与旧暖缓存，而是从 `~/.dsh/workbuddy-vault/<region>` 选一个可用账号继续服务
+（只读，绝不刷新——避免轮换掉 dsh 的 refresh token）。
+
+### Added
+
+- `src/dsh-vault.ts`：只读读取 dsh 插件的凭据 vault（`$DSH_HOME/workbuddy-vault/<region>/*.json`，
+  默认 `~/.dsh`；`$DSH_HOME` 优先）。`parseDshVaultDocument`（`version:1` + `auth`/`account`
+  形状，秒级时间戳换算 ms，`source: 'dsh-vault'`）；`readDshVaultAccounts`（按区域过滤、
+  跳过 `.` 开头的文件）；`readDshPoolMeta`（读 dsh 的 `.workbuddy-pool.<region>.json` 的
+  `rotation.accountId` 与各账号 `credits.total`）；`rankDshVaultAccounts`（可用优先 → dsh
+  当前 rotation 账号优先 → 积分多 → 到期晚 → id 决胜）。
+- `src/auth.ts`：`WorkBuddyCredential.source` 新增 `'dsh-vault'`；`RegionCredentialStoreOptions`
+  新增 `dshVaultFallback`（默认在未显式给 `desktopPath` 时开启）。`currentAnchored()` 在桌面
+  登录读不到时走 `readDshVaultFallback()`；`resolve()` 对 `dsh-vault` 凭据直接返回、**永不刷新**。
+- 测试：`tests/dsh-vault.test.ts`（5 个：DSH_HOME 解析、vault 文档解析与版本拒绝、按区域过滤、
+  排序、池元数据读取），`tests/auth.test.ts` 新增「迁移/注销标记剔除旧 AppData 候选」与
+  「桌面登录缺失时回退 dsh vault 且不触发 refresh」两个用例。
+
+### Fixed
+
+- **迁移/注销后回落旧 AppData 副本**：`~/.workbuddy/auth/` 下出现 `*.migrated` 或
+  `*.logged-out` 标记时，`filterSupersededDesktopCandidates()` 剔除旧 AppData 候选；否则桌面端
+  在 5.13+ 迁移后注销，桥仍会解析迁移前冻结的 AppData 旧文件并报告「signed-in」+ 用已吊销的
+  token 请求。`readDesktop`/`readWarmCredential`/`desktopFilePresent` 都改用
+  `effectiveDesktopCandidates()`。
+
+### Notes
+
+- dsh vault 账号是 dsh 插件自己维护的会话：桥只读它、不写它、不刷新它；dsh 那边的刷新/轮换
+  会自然更新 vault 文件，桥下次读到的就是新 token。桌面端重新登录后仍优先用桌面登录
+  （桌面锚定语义不变）。
+
 ## [2.9.0] - 2026-12-22
 
 **从上游 `dsh-workbuddy-connect` 5.40.2→5.43.0 同步协议与客户端形态修复**（错误分类、积分读取、
