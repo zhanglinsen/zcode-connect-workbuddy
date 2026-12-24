@@ -1094,11 +1094,8 @@ export class WorkBuddyUpstreamClient {
     return { total, accounts }
   }
 
-  /** Query today's check-in status without changing account state. CN billing only. */
+  /** Query today's check-in status without changing account state (both regions). */
   async fetchCheckinStatus(credential: WorkBuddyCredential): Promise<WorkBuddyCheckinStatus> {
-    if (regionOf(credential.domain) === 'global') {
-      throw new Error('workbuddy check-in activity is CN-only; the global billing host does not serve it')
-    }
     const response = await fetch(`${billingBase(credential)}/v2/billing/meter/checkin-activity-status`, {
       method: 'POST',
       headers: billingHeaders(credential, await this.devicePair(credential)),
@@ -1127,11 +1124,8 @@ export class WorkBuddyUpstreamClient {
     }
   }
 
-  /** Claim today's check-in reward. A WRITE against the billing host: CN only, explicit caller. */
+  /** Claim today's check-in reward. A WRITE against the billing host: explicit caller only. */
   async claimDailyCheckin(credential: WorkBuddyCredential): Promise<WorkBuddyCheckinClaim> {
-    if (regionOf(credential.domain) === 'global') {
-      throw new Error('workbuddy check-in activity is CN-only; the global billing host does not serve it')
-    }
     const response = await fetch(`${billingBase(credential)}/v2/billing/meter/daily-checkin`, {
       method: 'POST',
       headers: billingHeaders(credential, await this.devicePair(credential)),

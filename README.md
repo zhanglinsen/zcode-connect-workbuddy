@@ -398,9 +398,16 @@ WorkBuddy 每次重新登录都会把当前认证文件另存一份备份，于�
 - **优先级**：可用账号优先 → 积分 3 天内到期者优先（先花快过期的）→ 积分多者优先；
   被限流的账号冷却 30 分钟、积分耗尽冷却 1 天、凭据被上游拒绝冷却 6 小时。
 - **巡检**：`node src/cli.ts pool --region cn` 只读列出本机账号（指纹前 8 位 + 积分 +
-  签到状态）；加 `--claim` 才会替"今天还没签"的国内区账号领签到奖励。
-- **自动签到**：`serve` 进程环境变量 `WORKBUDDY_AUTO_CHECKIN=1` 后每 30 分钟扫一次，
-  到点未签就领；这是对计费域的写操作，所以默认关闭、由你显式打开。
+  签到状态）；加 `--claim` 才会替"今天还没签"的账号领签到奖励。
+- **签到命令（CN + Global）**：
+  - `node src/cli.ts checkin status` — 查看自动签到开关。
+  - `node src/cli.ts checkin claim` — 立即给 CN + Global 两区全部已知账号（桌面登录 +
+    只读 dsh vault）签到；`--region global` 可只签一个区。先查状态、已签不重复请求。
+  - `node src/cli.ts checkin on` / `off` — 打开/关闭自动签到（写 `<stateDir>/checkin.json`，
+    默认关；`WORKBUDDY_AUTO_CHECKIN=1` 也可开启并优先）。
+- **自动签到**：打开 `checkin on`（或 `WORKBUDDY_AUTO_CHECKIN=1`）后，桥每 30 分钟扫一次
+  CN + Global 全部已知账号，未签就领；这是对计费域的写操作，所以默认关闭。dsh vault
+  凭据只读、过期跳过，绝不刷新（刷新会轮换 refresh token 踢掉 dsh）。
 - 事实文件 `pool-<region>.json` 只记录探测结论与积分快照，**不含任何 token**；
   删掉它只会丢冷却计时，不会丢登录。
 

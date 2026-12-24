@@ -2,6 +2,39 @@
 
 按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 组织，版本号遵循 [SemVer](https://semver.org/lang/zh-CN/)。
 
+## [2.11.0] - 2026-12-24
+
+**Global 每日签到并集成进插件**：国际版同样提供 `/v2/billing/meter/checkin-activity-status` 与
+`/v2/billing/meter/daily-checkin`（实测 4 个国际账号 `active:true`、领取 200），移除
+「CN-only」限制，新增 `checkin` 子命令与可开关的自动签到，覆盖 CN + Global。
+
+### Added
+
+- `src/checkin.ts`：签到纯逻辑与开关。`autoCheckinEnabled()` / `setAutoCheckinEnabled()`
+  （`<stateDir>/checkin.json` `{enabled}`，默认关；`WORKBUDDY_AUTO_CHECKIN=1` 兼容旧版并优先）；
+  `canClaim()`（先查状态、`active && !todayCheckedIn` 才写）；`runCheckin()`（逐账号、
+  默认 600ms 间隔、单账号失败隔离、过期跳过、状态与领取结果结构化）。
+- CLI：`checkin status | claim | on | off`，`--region` 可限定区域；`claim` 是显式写操作。
+- 测试：`tests/checkin.test.ts`（3 个：开关/环境变量、canClaim 判定、只读状态与幂等领取/
+  过期/错误隔离）。
+
+### Changed
+
+- `src/upstream.ts`：`fetchCheckinStatus()` / `claimDailyCheckin()` 不再拒绝 global 凭据；两个区域
+  走各自的 `billingBase()`（global 按 `workbuddy.ai` / `codebuddy.ai` 域名选网关）。
+- `src/cli.ts`：
+  - 新增 `knownAccounts(region)`：合并桌面认证文件与只读 dsh vault（按指纹去重）。
+    `pool` 巡检与自动签到都改用它——桌面端登出后，dsh vault 里的活账号也能签到。
+  - `pool --region global`（默认 `auto` 已含两区）现在显示签到状态；`--claim` 时两区都领。
+  - `checkinSweep()` 覆盖 CN + Global，默认仍关（`WORKBUDDY_AUTO_CHECKIN=1` 开启）；
+    dsh-vault 凭据过期直接跳过，不刷新、不轮换 dsh 的 refresh token。
+
+### Notes
+
+- 幂等性：先查 `active && !todayCheckedIn` 再调用领取接口；服务端每账号每日一次。
+- 社区参考：`byteat/workbuddy-global-checkin`（DSH 插件，MIT，只读 dsh vault 的 global 凭据）；
+  本桥的实现与 CN 签到保持同一套接口与日志口径，不依赖额外插件。
+
 ## [2.10.0] - 2026-12-22
 
 **桌面登录缺失时只读回退到 dsh 插件 vault**：WorkBuddy 桌面端注销/迁移后，桥不再死抱旧

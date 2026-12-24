@@ -101,6 +101,23 @@ node "$BRIDGE/src/cli.ts" smoke --region cn --model hy3   # 真实调用（可�
 
 `providers` / `prune` 不需要桥在跑（只读写配置文件）。
 
+### 每日签到（CN + Global，可选）
+
+用户提到「签到」「领积分」「自动签到」时：
+
+```powershell
+node "$BRIDGE/src/cli.ts" checkin status            # 查看自动签到开关
+node "$BRIDGE/src/cli.ts" checkin claim             # 立即给两区全部账号签到（写操作，先问用户）
+node "$BRIDGE/src/cli.ts" checkin claim --region global  # 只签国际区
+node "$BRIDGE/src/cli.ts" checkin on                # 打开自动签到（bridge 每 30 分钟扫一次）
+node "$BRIDGE/src/cli.ts" checkin off               # 关闭自动签到
+```
+
+- 账号来源是桌面登录文件 + 只读 dsh vault（`~/.dsh/workbuddy-vault/<region>`），按指纹去重；
+  桌面端登出后 dsh 里活着的账号也能签到。
+- `claim` 是显式写操作，需用户同意；先查状态，已签不重复领；自动签到默认关。
+- dsh vault 凭据只读、过期跳过，绝不刷新（避免轮换 refresh token 踢掉 dsh）。
+
 `install` 写 ZCode 那份个人 provider 配置：默认 `%USERPROFILE%\.zcode\v2\provider_config.json`；
 若改过数据目录（`dataBaseDir`），则写 `<数据目录>\.zcode\v2\provider_config.json`——**那份才是
 ZCode 实际读的**（脚本会读 `setting.json` 自行判断）。`ZCODE_PROVIDER_CONFIG`（绝对路径）可覆盖。

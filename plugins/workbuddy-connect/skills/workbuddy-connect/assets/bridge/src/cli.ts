@@ -6,7 +6,9 @@ import { pathToFileURL } from 'node:url'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { existsSync, renameSync } from 'node:fs'
 import { randomBytes, createHash } from 'node:crypto'
-import { RegionCredentialStore, discoverDesktopAccounts } from './auth.ts'
+import { RegionCredentialStore, accountFingerprint, discoverDesktopAccounts } from './auth.ts'
+import { readDshVaultAccounts } from './dsh-vault.ts'
+import { autoCheckinEnabled, runCheckin, setAutoCheckinEnabled } from './checkin.ts'
 import { WorkBuddyUpstreamClient } from './upstream.ts'
 import { PooledRegionStore, WorkBuddyPoolStore } from './pool-store.ts'
 import { deviceEnabled, deviceHeadersFor, loadDeviceSalt, setDeviceEnabled } from './device.ts'
@@ -81,7 +83,9 @@ export function usage(program = programName()): string {
     '  smoke                 one real call through the bridge (spends credits).',
     '                        Requires --region cn|global --model ID',
     '  pool                  inspect the local account pool (read-only credits +',
-    '                        check-in status). --claim also claims CN daily check-in',
+    '                        check-in status). --claim also claims daily check-in',
+    '  checkin              CN + Global daily check-in: status | claim | on | off',
+    '                       (claim is a write; auto-checkin is opt-in via on)',
     '  device                virtual device-id switch: status | on | off (off by',
     '                        default; ids are locally derived, never a real token)',
     '',
@@ -206,27 +210,39 @@ function creditsToSnapshot(credits: { total: number, accounts: ReadonlyArray<{ r
 }
 
 /**
- * 自动签到巡检（国内区）：扫全部已发现账号，到点未签就领。
- * 只在 serve 且 WORKBUDDY_AUTO_CHECKIN=1 时被调；输出走 stderr 且不含任何凭据字段。
+ * 一个区域的全部可用账号（桌面认证文件 + 只读 dsh vault，按指纹去重）。
+ * 签到和池巡检用同一份清单，避免桌面端登出后漏掉 dsh 里活着的账号。
+ */
+async function knownAccounts(region: Region): Promise<Array<{ id: string, credential: any, nickname?: string }>> {
+  const desktop = await discoverDesktopAccounts(region)
+  const out = new Map<string, { id: string, credential: any, nickname?: string }>()
+  for (const account of desktop) {
+    out.set(account.fingerprint, { id: account.fingerprint, credential: account.credential, nickname: account.credential.nickname })
+  }
+  const vault = await readDshVaultAccounts(region)
+  for (const entry of vault) {
+    const id = accountFingerprint(region, entry.credential) ?? entry.id
+    if (out.has(id)) continue
+    out.set(id, { id, credential: entry.credential, nickname: entry.credential.nickname })
+  }
+  return [...out.values()]
+}
+
+/**
+ * 自动签到后台巡检（CN + Global）：按 `checkin.json` 开关（或 WORKBUDDY_AUTO_CHECKIN=1）
+ * 扫两区域全部已知账号，未签就领。输出走 stderr 且不含任何凭据字段。
+ * dsh vault 凭据只读、不刷新（刷新会轮换 refresh token 踢掉 dsh）。
  */
 async function checkinSweep(client: WorkBuddyUpstreamClient, directory: string): Promise<void> {
-  const store = new WorkBuddyPoolStore(directory, 'cn')
-  const accounts = await discoverDesktopAccounts('cn')
-  for (const account of accounts) {
-    let credential = account.credential
-    if (credential.expiresAtMs <= Date.now()) {
-      try { credential = { ...credential, accessToken: (await client.refreshToken(credential)).accessToken } }
-      catch { continue }
+  if (!await autoCheckinEnabled(directory)) return
+  for (const region of ['cn', 'global'] as const) {
+    const accounts = await knownAccounts(region)
+    const rows = await runCheckin(client, region, accounts, { claim: true })
+    for (const row of rows) {
+      if (row.status === 'claimed' || row.status === 'error') {
+        console.error(JSON.stringify({ service: 'workbuddy-connect', event: 'auto-checkin', ...row }))
+      }
     }
-    const status = await client.fetchCheckinStatus(credential).catch(() => undefined)
-    if (status === undefined || !status.active || status.todayCheckedIn) continue
-    const claimed = await client.claimDailyCheckin(credential).catch((error: any) => ({ error: String(error?.message ?? error) }))
-    console.error(JSON.stringify({
-      service: 'workbuddy-connect', event: 'auto-checkin',
-      account: account.fingerprint.slice(0, 8),
-      ...('error' in claimed) ? { error: claimed.error } : { credit: claimed.credit, streakDays: claimed.streakDays },
-    }))
-    void store
   }
 }
 
@@ -274,31 +290,31 @@ export async function main(): Promise<void> {
     if (removalIsBlocked(reports)) process.exitCode = 2
     return
   }
-  // 账号池巡检：不走桥，直接对上游读积分/签到状态；--claim 才是写操作。
-  if (command === 'pool') {
-    const client = new WorkBuddyUpstreamClient()
-    const regionChoicePool = parseRegionChoice(args.values.region)
-    const regions = regionChoicePool === 'auto' ? (['cn', 'global'] as const) : (regionChoicePool === 'both' ? (['cn', 'global'] as const) : [regionChoicePool])
-    const claim = args.values.claim === true
-    for (const region of regions) {
-      const store = new WorkBuddyPoolStore(stateDir, region)
-      const accounts = await discoverDesktopAccounts(region)
-      const rows = []
-      for (const account of accounts) {
-        const fact = await store.fact(account.fingerprint)
-        const credits = await client.fetchCredits(account.credential).catch(() => undefined)
-        if (credits !== undefined) {
-          await store.recordCredits(account.fingerprint, creditsToSnapshot(credits))
-        }
-        const row: Record<string, unknown> = {
-          id: account.fingerprint.slice(0, 8),
-          nickname: account.credential.nickname,
-          expiresAtMs: account.credential.expiresAtMs,
-          credits: credits?.total ?? fact.credits?.total ?? '(unknown)',
-          ...(fact.probe !== undefined ? { lastProbe: fact.probe } : {}),
-        }
-        // 签到是国内区活动；--claim 才写，普通巡检只读状态。
-        if (region === 'cn') {
+    // 账号池巡检：两区域全部已知账号（桌面 + dsh vault 只读），--claim 才写。
+    if (command === 'pool') {
+      const client = new WorkBuddyUpstreamClient()
+      const regionChoicePool = parseRegionChoice(args.values.region)
+      const regions = regionChoicePool === 'auto' || regionChoicePool === 'both' ? (['cn', 'global'] as const) : [regionChoicePool]
+      const claim = args.values.claim === true
+      for (const region of regions) {
+        const store = new WorkBuddyPoolStore(stateDir, region)
+        const accounts = await knownAccounts(region)
+        const rows = []
+        for (const account of accounts) {
+          const fact = await store.fact(account.id)
+          const credits = await client.fetchCredits(account.credential).catch(() => undefined)
+          if (credits !== undefined) {
+            await store.recordCredits(account.id, creditsToSnapshot(credits))
+          }
+          const row: Record<string, unknown> = {
+            id: account.id.slice(0, 8),
+            nickname: account.nickname,
+            source: account.credential.source,
+            expiresAtMs: account.credential.expiresAtMs,
+            credits: credits?.total ?? fact.credits?.total ?? '(unknown)',
+            ...(fact.probe !== undefined ? { lastProbe: fact.probe } : {}),
+          }
+          // 签到状态两区都支持；--claim 才写，普通巡检只读状态。
           const status = await client.fetchCheckinStatus(account.credential).catch((error: any) => ({ error: String(error?.message ?? error) }))
           if (claim && 'active' in status && status.active && !status.todayCheckedIn) {
             const claimed = await client.claimDailyCheckin(account.credential).catch((error: any) => ({ error: String(error?.message ?? error) }))
@@ -306,16 +322,35 @@ export async function main(): Promise<void> {
           } else {
             row['checkin'] = status
           }
+          rows.push(row)
         }
-        rows.push(row)
+        console.log(JSON.stringify({ region, factsFile: store.file, accounts: rows }, null, 2))
       }
-      console.log(JSON.stringify({ region, factsFile: store.file, accounts: rows }, null, 2))
+      return
     }
-    return
-  }
-  // 设备指纹（虚拟派生档）开关：只读本机文件，不碰上游。
-  if (command === 'device') {
+  // 设备指纹与每日签到开关（只读本机文件，不碰上游）。
+  if (command === 'device' || command === 'checkin') {
     const action = args.positionals[1] ?? 'status'
+    if (command === 'checkin') {
+      if (action === 'on' || action === 'off') {
+        await setAutoCheckinEnabled(stateDir, action === 'on')
+      } else if (action !== 'status' && action !== 'claim') {
+        throw new Error(`checkin: unknown action "${action}" (use status|claim|on|off)`)
+      }
+      const enabled = await autoCheckinEnabled(stateDir)
+      if (action === 'status' || action === 'on' || action === 'off') {
+        console.log(JSON.stringify({ stateDir, autoCheckin: enabled, regions: ['cn', 'global'] }, null, 2))
+        return
+      }
+      // claim：显式写操作，CN + Global 两区全部已知账号，按 ID 顺序逐个领。
+      const client = new WorkBuddyUpstreamClient()
+      const choice = parseRegionChoice(args.values.region)
+      const regions = choice === 'auto' || choice === 'both' ? (['cn', 'global'] as const) : [choice]
+      const rows = []
+      for (const region of regions) rows.push(...await runCheckin(client, region, await knownAccounts(region), { claim: true }))
+      console.log(JSON.stringify({ regions, accounts: rows }, null, 2))
+      return
+    }
     if (action === 'on') await setDeviceEnabled(stateDir, true)
     else if (action === 'off') await setDeviceEnabled(stateDir, false)
     else if (action !== 'status') throw new Error(`device: unknown action "${action}" (use status|on|off)`)
@@ -374,8 +409,8 @@ export async function main(): Promise<void> {
     const url = await bridge.listen()
     await writeJsonAtomic(join(stateDir, 'runtime.json'), { pid: process.pid, url, startedAt: new Date().toISOString() })
     console.log(JSON.stringify({ service: 'workbuddy-connect', url, pid: process.pid, pool: poolEnabled }))
-    // 自动签到（默认关）：WORKBUDDY_AUTO_CHECKIN=1 时每 30 分钟扫一次国内区账号。
-    if (process.env.WORKBUDDY_AUTO_CHECKIN === '1') {
+    // 自动签到（默认关）：checkin on 或 WORKBUDDY_AUTO_CHECKIN=1 时每 30 分钟扫 CN + Global。
+    if (await autoCheckinEnabled(stateDir)) {
       const sweep = async (): Promise<void> => {
         try { await checkinSweep(client, stateDir) } catch (error: any) {
           console.error(`workbuddy-connect: auto checkin sweep failed: ${String(error?.message ?? error)}`)
