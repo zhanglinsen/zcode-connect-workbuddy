@@ -50,8 +50,8 @@ const MAX_BODY = 64 * 1024 * 1024
 const RESEND_ATTEMPTS = 2
 /** Base backoff for a resend; multiplied by the attempt number. */
 const RESEND_DELAY_MS = 400
-/** 池模式下账号级失败允许的最大换号次数。 */
-const FAILOVER_ATTEMPTS = 2
+/** 池模式下账号级失败允许的最大换号次数（至少覆盖全部已发现账号）。 */
+const FAILOVER_ATTEMPTS = 6
 /** 会触发换号的错误类别：账号的问题，不是请求的问题。 */
 const SWITCHABLE_KINDS = new Set(['hard_credit', 'soft_rate', 'session_dead', 'server'])
 /** Ceiling for the request body kept beside a rejection, in bytes. */

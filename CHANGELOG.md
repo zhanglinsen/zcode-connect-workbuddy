@@ -2,6 +2,30 @@
 
 按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 组织，版本号遵循 [SemVer](https://semver.org/lang/zh-CN/)。
 
+## [2.13.0] - 2026-12-25
+
+**账号池默认开启 + 覆盖 dsh vault 全部账号**：复刻 dsh 的多账号 failover 行为——遇到 429/6004
+等账号级限流时自动换下一个可用账号，不再把 `soft_rate` 直接抛给 ZCode。
+
+### Changed
+
+- `src/cli.ts`：账号池默认开启（`WORKBUDDY_POOL=0` 可退回单账号），与 dsh 账号池
+  `enabled:false` 默认相同口径相反——按用户要求「复刻 dsh 完整功能」对齐其实际多账号使用方式。
+- `src/pool-store.ts`：`ensureDiscovered()` 除桌面认证文件外，还只读纳入 `dsh-vault` 的全部
+  区域账号（按指纹去重）；`freshBackupCredential()` 对 dsh-vault 凭据绝不刷新（过期即跳过，
+  由 dsh 自己更新 vault），避免轮换 refresh token 把 dsh 踢下线。
+- `src/server.ts`：单轮最大换号次数 2 → 6，覆盖全部已发现账号。
+- `README.md`：账号池默认开启说明与 `WORKBUDDY_POOL=0` 回退方式。
+
+### Notes
+
+- dsh 5.43.2–5.43.4 同步评估：新加的 `11158` 模型套餐限制、CN 6004 连锁限流保护
+  （`cascade-guard.ts`、`cascade-policy.ts`）、国内版猫猫旅行、DSH 0.4 兼容均属 dsh 宿主/UI
+  或 CN 账号池专属功能，本桥不直接适用；`11158` 归类（模型套餐限制而非凭据失效）计划在
+  下一轮把 `classifyUpstreamError` 对齐。
+- 真机验证：`Kimi-K3.2-Flash · x0.00` 在 `97f31c90` 被 429/6004 限流时，自动换到
+  `18282471` 成功返回 `bridge ok`（200），限流账号记入冷却，其他账号仍可用。
+
 ## [2.12.0] - 2026-12-25
 
 **每日自动刷新计划任务（Windows）**：把「每天自动刷新模型目录/别名、（可选）签到」做成插件自带的

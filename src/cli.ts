@@ -398,8 +398,9 @@ export async function main(): Promise<void> {
   if (command === 'serve') {
     const client = new WorkBuddyUpstreamClient({ device: credential => deviceHeadersFor(stateDir, credential) })
     const plain = storesFor(stateDir)
-    // 账号池默认关（单账号行为不变）；WORKBUDDY_POOL=1 打开发现与换号。
-    const poolEnabled = process.env.WORKBUDDY_POOL === '1'
+    // 账号池默认开启（复刻 dsh 的多账号 failover：429/402/401/502 换下一个可用账号）；
+    // WORKBUDDY_POOL=0 可退回到单账号行为。
+    const poolEnabled = process.env.WORKBUDDY_POOL !== '0'
     const stores = poolEnabled
       ? Object.fromEntries((['cn', 'global'] as const).map(region => [region, new PooledRegionStore({
         region, stateDir, current: plain[region], client, enabled: true,

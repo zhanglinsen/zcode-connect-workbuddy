@@ -21,6 +21,7 @@ import {
   type WorkBuddyCredential,
   type WorkBuddyRegion,
 } from './auth.ts'
+import { readDshVaultAccounts } from './dsh-vault.ts'
 import { readJsonFile, writeJsonAtomic } from './storage.ts'
 import {
   pickAccount,
@@ -156,13 +157,22 @@ export class PooledRegionStore {
 
   get factsFile(): string { return this.store.file }
 
-  /** 发现备份账号（每进程一次；重复调用复用结果）。 */
+  /** 发现备份账号（桌面认证文件 + 只读 dsh vault，按指纹去重，每进程一次）。 */
   private async ensureDiscovered(): Promise<void> {
     this.discovery ??= (async () => {
       const accounts = await discoverDesktopAccounts(this.options.region)
       for (const account of accounts) {
         if (!this.backupCredentials.has(account.fingerprint)) {
           this.backupCredentials.set(account.fingerprint, account.credential)
+        }
+      }
+      // dsh vault accounts are plugin-owned and refreshed by dsh itself; read
+      // them read-only here (never refresh them: a refresh rotates the pair and
+      // signs dsh out). They are the fallback when desktop files are absent.
+      for (const entry of await readDshVaultAccounts(this.options.region)) {
+        const fingerprint = accountFingerprint(this.options.region, entry.credential)
+        if (fingerprint !== undefined && !this.backupCredentials.has(fingerprint)) {
+          this.backupCredentials.set(fingerprint, entry.credential)
         }
       }
     })()
@@ -177,6 +187,12 @@ export class PooledRegionStore {
   private async freshBackupCredential(fingerprint: string): Promise<WorkBuddyCredential | undefined> {
     const cached = this.backupCredentials.get(fingerprint)
     if (cached === undefined) return undefined
+    // dsh vault credentials are read-only: never refresh them here (a refresh
+    // rotates the token pair and signs dsh out). dsh refreshes its own vault.
+    if (cached.source === 'dsh-vault') {
+      if (cached.expiresAtMs > Date.now() + 30_000) return cached
+      return undefined
+    }
     if (cached.expiresAtMs > Date.now() + 60_000) return cached
     const cacheFile = accountCachePath(this.options.stateDir, this.options.region, fingerprint)
     const persisted = await readJsonFile(cacheFile)
