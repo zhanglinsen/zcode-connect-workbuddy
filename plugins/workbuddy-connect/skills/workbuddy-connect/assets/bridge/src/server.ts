@@ -41,6 +41,7 @@ const errorStatus = {
   session_dead: 401,
   gateway_auth: 401,
   model_not_found: 502,
+  model_tier: 400,
   not_found: 404,
   server: 502,
   client: 400,

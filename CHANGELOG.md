@@ -2,6 +2,19 @@
 
 按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 组织，版本号遵循 [SemVer](https://semver.org/lang/zh-CN/)。
 
+## [2.14.0] - 2026-12-25
+
+**同步 dsh 5.43.2 的 `11158` 业务码归类**：账号套餐不含该模型（model entitlement）
+不再被当成凭据失效或触发换号，按 400 `model_tier` 返回。
+
+### Changed
+
+- `src/upstream.ts`：`UpstreamErrorKind` 新增 `model_tier`；`classifyUpstreamError()`
+  识别业务码 `11158`（对齐 dsh PR #509 / #513）。
+- `src/server.ts`：`errorStatus.model_tier = 400`。
+- `src/pool-store.ts`：`probeOutcomeOf('model_tier')` 返回 undefined（不换号、不记账号级冷却）。
+- `tests/upstream.test.ts`：补 11158 分类用例。
+
 ## [2.13.0] - 2026-12-25
 
 **账号池默认开启 + 覆盖 dsh vault 全部账号**：复刻 dsh 的多账号 failover 行为——遇到 429/6004

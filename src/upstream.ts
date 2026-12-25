@@ -26,6 +26,8 @@ export type UpstreamErrorKind =
   | 'session_dead'
   /** Retired model id (business code 11102): a fact about the model. */
   | 'model_not_found'
+  /** Account's plan does not include the model (business code 11158). */
+  | 'model_tier'
   | 'not_found'
   /** HTML 401/403 from the gateway edge (openresty/APISIX), not a business verdict. */
   | 'gateway_auth'
@@ -208,6 +210,8 @@ const CREDITS_EXHAUSTED_CODE = 14018
 const MODEL_BUSY_CODE = 14003
 /** Retired model id (11102): a fact about the model, not the account. */
 const MODEL_NOT_FOUND_CODE = 11102
+/** Account's plan does not include this model (11158): model entitlement, not a credential failure. */
+const MODEL_TIER_CODE = 11158
 
 /** The concrete effort spellings WorkBuddy exposes on the wire. */
 const EFFORT_VALUES: readonly WorkBuddyEffort[] = ['low', 'medium', 'high', 'xhigh', 'max']
@@ -394,6 +398,7 @@ export function classifyUpstreamError(status: number, body: string): UpstreamErr
   // 429/400 carrying them is not filed as soft_rate/client.
   if (statesBusinessCode(body, MODEL_BUSY_CODE)) return 'model_busy'
   if (statesBusinessCode(body, MODEL_NOT_FOUND_CODE)) return 'model_not_found'
+  if (statesBusinessCode(body, MODEL_TIER_CODE)) return 'model_tier'
   if (status === 429) return 'soft_rate'
   if (status === 404) return 'not_found'
   // Before the generic 4xx branch: a gateway HTML page must not be reported

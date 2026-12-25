@@ -243,6 +243,8 @@ test('classifyUpstreamError reads business codes and gateway edge pages', () => 
   assert.equal(classifyUpstreamError(429, JSON.stringify({ code: 14003, msg: 'too many requests' })), 'model_busy')
   // 11102 retired model id is model_not_found
   assert.equal(classifyUpstreamError(400, JSON.stringify({ code: 11102, msg: 'service info not found' })), 'model_not_found')
+  // 11158 account plan does not include this model (not a credential failure)
+  assert.equal(classifyUpstreamError(400, JSON.stringify({ code: 11158, msg: 'model not included in plan' })), 'model_tier')
   // 12153 session dead
   assert.equal(classifyUpstreamError(401, JSON.stringify({ code: 12153, msg: 'x' })), 'session_dead')
   // APISIX/openresty HTML 401 is gateway_auth, not client

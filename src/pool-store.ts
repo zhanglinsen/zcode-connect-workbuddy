@@ -114,6 +114,7 @@ export function probeOutcomeOf(kind: string): WorkBuddyPoolProbeOutcome | undefi
     // 换号解决不了，也不该给现任账号记一次账号级结论。
     case 'model_busy':
     case 'model_not_found':
+    case 'model_tier':
     case 'gateway_auth':
     case 'not_found':
     case 'client': return undefined
