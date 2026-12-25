@@ -13,6 +13,7 @@ const entries = [
   'scripts/Start-Bridge.ps1', 'scripts/Install.ps1', 'scripts/Uninstall.ps1',
   'scripts/Run-Bridge.ps1', 'scripts/Launch-Bridge.vbs',
   'scripts/Install-BridgeTask.ps1', 'scripts/Remove-BridgeTask.ps1',
+  'scripts/Install-DailyRefreshTask.ps1', 'scripts/Daily-Refresh.ps1',
   'scripts/Resolve-NodePath.ps1',
   'scripts/macos',
   'Install.cmd', 'Start-Bridge.cmd', 'Uninstall.cmd',

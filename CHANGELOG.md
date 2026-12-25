@@ -2,6 +2,32 @@
 
 按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 组织，版本号遵循 [SemVer](https://semver.org/lang/zh-CN/)。
 
+## [2.12.0] - 2026-12-25
+
+**每日自动刷新计划任务（Windows）**：把「每天自动刷新模型目录/别名、（可选）签到」做成插件自带的
+计划任务脚本，不依赖 ZCode 是否打开，也可以单独安装/卸载。
+
+### Added
+
+- `scripts/Daily-Refresh.ps1`：单次刷新脚本。
+  - 先检查桥 `/healthz`；不在运行就启动计划任务（或 `Start-Bridge.ps1`）并等待健康，不重启健康的桥。
+  - 对 `cn` / `global`（`-Region both`）分别跑 `cli.ts install --state-dir ... --region <r>`：
+    两区互相隔离，某一区上游不可用时只记日志失败、保留该区原有 ZCode 配置不动
+    （`install` 本身也是先取完整目录再写配置）。
+  - 若 `checkin on` 已开启（或 `WORKBUDDY_AUTO_CHECKIN=1`），顺带跑一次 `checkin claim` 并汇总
+    `claimed / already / skippedOrError`；`-SkipCheckin` 可跳过。
+  - 用独占锁文件 `daily-refresh.lock` 防并发重入；日志写 `<stateDir>/daily-refresh.log`
+    （ASCII 编码，不含 token）；强制 `Console.OutputEncoding = UTF8`，修复 PowerShell 5.1
+    默认 GBK 解码 Node UTF-8 输出导致中文昵称乱码、JSON 解析失败的问题。
+- `scripts/Install-DailyRefreshTask.ps1`：注册/更新/卸载 Windows 计划任务。
+  - 默认每天 **09:30**（`-Hour` / `-Minute` 可改）运行，`-StartWhenAvailable` 自动补跑
+    关机/休眠错过的当天任务。
+  - 任务名 `WorkBuddy Daily Refresh-<hash>`（与桥任务的哈希规则一致），任务动作严格校验
+    只属于本脚本（`-Uninstall` 只删自己创建的任务，不动其他任务）。
+  - `-Region` 默认 `both`；运行时 Node 由 `Resolve-NodePath.ps1` 解析后写入任务参数。
+- `scripts/build-plugin.mjs`：把两个脚本打进插件自包含运行时。
+- `README.md` / `SKILL.md` 补充「每日自动刷新」说明。
+
 ## [2.11.0] - 2026-12-24
 
 **Global 每日签到并集成进插件**：国际版同样提供 `/v2/billing/meter/checkin-activity-status` 与

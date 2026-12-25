@@ -118,6 +118,20 @@ node "$BRIDGE/src/cli.ts" checkin off               # 关闭自动签到
 - `claim` 是显式写操作，需用户同意；先查状态，已签不重复领；自动签到默认关。
 - dsh vault 凭据只读、过期跳过，绝不刷新（避免轮换 refresh token 踢掉 dsh）。
 
+### 每日自动刷新模型（可选，Windows）
+
+模型/倍率变了但用户没重跑 `install` 时，提醒或帮忙注册每日刷新计划任务（默认 09:30，参数
+`-Hour` / `-Minute` / `-Region` 可调）：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File "$BRIDGE/scripts/Install-DailyRefreshTask.ps1"
+# 立即跑一次：powershell -ExecutionPolicy Bypass -File "$BRIDGE/scripts/Daily-Refresh.ps1"
+# 卸载：powershell -ExecutionPolicy Bypass -File "$BRIDGE/scripts/Install-DailyRefreshTask.ps1" -Uninstall
+```
+
+它每天自动 `install --region cn` + `--region global`（同步别名表），`checkin on` 开启时顺带签到；
+日志在 `<stateDir>/daily-refresh.log`。
+
 `install` 写 ZCode 那份个人 provider 配置：默认 `%USERPROFILE%\.zcode\v2\provider_config.json`；
 若改过数据目录（`dataBaseDir`），则写 `<数据目录>\.zcode\v2\provider_config.json`——**那份才是
 ZCode 实际读的**（脚本会读 `setting.json` 自行判断）。`ZCODE_PROVIDER_CONFIG`（绝对路径）可覆盖。

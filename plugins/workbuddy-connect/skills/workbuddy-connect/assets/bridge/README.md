@@ -411,6 +411,31 @@ WorkBuddy 每次重新登录都会把当前认证文件另存一份备份，于�
 - 事实文件 `pool-<region>.json` 只记录探测结论与积分快照，**不含任何 token**；
   删掉它只会丢冷却计时，不会丢登录。
 
+### 每日自动刷新（Windows 计划任务，可选）
+
+模型目录与倍率每天可能变化（别名是 `install` 时快照），可以用插件自带的脚本注册一个
+每天定时刷新的计划任务——不需要 ZCode 开着：
+
+```powershell
+# 注册/更新（默认每天 09:30，两区都刷；参数可改 -Hour / -Minute / -Region）
+powershell -ExecutionPolicy Bypass -File "$BRIDGE/scripts/Install-DailyRefreshTask.ps1"
+
+# 立即手动跑一次看看
+powershell -ExecutionPolicy Bypass -File "$BRIDGE/scripts/Daily-Refresh.ps1"
+
+# 卸载该定时任务（只删这个刷新任务，不影响桥本身的任务）
+powershell -ExecutionPolicy Bypass -File "$BRIDGE/scripts/Install-DailyRefreshTask.ps1" -Uninstall
+```
+
+- **做什么**：检查桥健康（没在跑就拉起）→ 分别执行 `install --region cn` 与
+  `install --region global` 同步模型目录与「名称 · x倍率」别名 → 若 `checkin on` 已开，
+  顺带跑一次签到。两区互相隔离，一区上游报错不会覆盖该区原有配置。
+- **补跑**：开启 `StartWhenAvailable`，电脑在设定时间休眠/关机会在下次可用时补跑；
+  用文件锁防并发重入。
+- **日志**：`<stateDir>/daily-refresh.log`（UTF-8 文本，不含 token），运行结果写在任务元数据
+  `daily-refresh-task.json`。ZCode 在每次打开新会话/模型选择器时会读取已更新的
+  `provider_config.json`（已打开的会话需重启 ZCode 或重开窗口才能看到新模型）。
+
 ## 设备指纹（虚拟派生档，可选，默认关）
 
 官方设备身份只能由客户端的设备 SDK 签发；本桥不伪造它，而是提供**虚拟派生档**：
