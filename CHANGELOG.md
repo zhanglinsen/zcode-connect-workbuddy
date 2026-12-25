@@ -2,6 +2,32 @@
 
 按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 组织，版本号遵循 [SemVer](https://semver.org/lang/zh-CN/)。
 
+## [2.15.0] - 2026-12-25
+
+**对齐 dsh 5.43.3/5.43.4 的 6004 连锁限流保护**：冷却按「账号 × 模型」、
+以服务端 `resetAt` 为下限、按 5/10/20/40/60 分钟阶梯升级，跨进程共享，
+确认 6004 时不再把同一请求重放到其他账号放大限流。
+
+### Added
+
+- `src/cooldown.ts`：按区域的匿名 sidecar 文件 `cooldown-<region>.json`（只含 SHA-256
+  前 24 位的模型/账号键与时间戳，无 token / uid / 昵称 / 请求内容）。
+  - `recordRateLimit()`：6004 确认后记录账号级 `resetAt` 截止与模型级跨账号暂停
+    （30 分钟内每多一个不同账号触发按 5/10/20/40/60 分钟升级，并发重复不升级）；
+  - `checkCooldown()`：发送前查模型级暂停与账号级 resetAt；
+  - `clearModelCooldown()`：成功响应后解除模型级暂停，保留账号级 resetAt 与滑动命中窗口。
+- `tests/cooldown.test.ts`（3 个）：匿名键、阶梯升级与账号×模型隔离、损坏文档忽略。
+
+### Changed
+
+- `src/server.ts`：
+  - 请求前查 `checkCooldown()`，命中则直接返回 429 `soft_rate` + `Retry-After`（不重放上游）；
+  - 确认 `6004` 时记录 `recordRateLimit()` 并停止换号，避免重放到其他账号；
+  - 成功响应后 `clearModelCooldown()`；
+  - 非 6004 的换号间加 2 秒间隔（对齐 dsh 批次节奏）。
+- `src/pool-store.ts`：dsh vault 凭据只在 accessToken 变化时更新缓存（使 dsh 自身刷新可被桥看到，
+  仍绝不主动刷新 vault）。
+
 ## [2.14.0] - 2026-12-25
 
 **同步 dsh 5.43.2 的 `11158` 业务码归类**：账号套餐不含该模型（model entitlement）

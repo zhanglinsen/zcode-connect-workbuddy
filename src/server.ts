@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { hostIsLoopback, originIsLoopback } from './loopback.ts'
 import { prepareChatBody, normalizeCredits, WorkBuddyUpstreamClient, type WorkBuddyUpstreamModel, type WorkBuddyRegion } from './upstream.ts'
 import { parseUpstreamResetAt } from './probe.ts'
+import { checkCooldown, clearModelCooldown, recordRateLimit } from './cooldown.ts'
 import { CompletionAccumulator, readSse } from './sse.ts'
 import { packageVersion } from './version.ts'
 import { shapeChatBody, shapeOptionsFromEnv, type ShapeOptions } from './shape.ts'
@@ -53,6 +54,18 @@ const RESEND_ATTEMPTS = 2
 const RESEND_DELAY_MS = 400
 /** 池模式下账号级失败允许的最大换号次数（至少覆盖全部已发现账号）。 */
 const FAILOVER_ATTEMPTS = 6
+/** 换号之间的最小间隔，避免并发重放耗尽备用账号。 */
+const FAILOVER_SPACING_MS = 2_000
+
+/** 上游明确返回业务码 6004（账号×模型频率限制）。 */
+function isConfirmed6004(result: { status: number; kind: string; message?: string }): boolean {
+  return result.status === 429 && result.kind === 'soft_rate' && /"code"\s*:\s*6004\b/u.test(String(result.message ?? ''))
+}
+
+/** 账号稳定标识，只用于冷却键（经 cooldownKey 哈希，不进日志或磁盘明文）。 */
+function accountIdOf(credential: any): string {
+  return String(credential?.uid ?? credential?.domain ?? '')
+}
 /** 会触发换号的错误类别：账号的问题，不是请求的问题。 */
 const SWITCHABLE_KINDS = new Set(['hard_credit', 'soft_rate', 'session_dead', 'server'])
 /** Ceiling for the request body kept beside a rejection, in bytes. */
@@ -303,7 +316,21 @@ export function createBridge(options: BridgeOptions) {
         fail(res, 413, 'request_too_large', `Request is ${shaped.bytesOut} bytes after local image shaping, over this bridge's ${shapeOptions.maxBytes}-byte budget; send fewer images or raise WORKBUDDY_SHAPE_MAX_BYTES`); return
       }
       const prepared = prepareChatBody(JSON.stringify(chat))
-      let result = await client.chatStream(credential, prepared, controller.signal)
+      // Cross-account 6004 cascade guard: if this model is currently paused (or
+      // this account's server-stated reset time has not passed), fail locally
+      // without replaying the request against other accounts.
+      let result: Awaited<ReturnType<WorkBuddyUpstreamClient['chatStream']>> | undefined
+      if (options.stateDir !== undefined) {
+        const pausedUntil = await checkCooldown({ stateDir: options.stateDir, region, model: realModelId, account: accountIdOf(credential) })
+        if (pausedUntil !== undefined) {
+          fail(res, 429, 'soft_rate', `WorkBuddy ${region} paused ${realModelId} until ${new Date(pausedUntil).toISOString()} (6004 cascade guard)`, {
+            'x-should-retry': 'false',
+            'retry-after': String(Math.max(1, Math.ceil((pausedUntil - Date.now()) / 1000))),
+          })
+          return
+        }
+      }
+      result = await client.chatStream(credential, prepared, controller.signal)
       // The upstream sometimes answers 11128 ("Request blocked. Please send it
       // again") for a request it would accept a moment later: that block is an
       // advisory anti-abuse pause, not a defect in this body. Resending is the
@@ -314,14 +341,31 @@ export function createBridge(options: BridgeOptions) {
         if (controller.signal.aborted) break
         result = await client.chatStream(credential, prepared, controller.signal)
       }
-      // 账号级失败（429/402/401/502）换下一个池内账号再试一次；400 一类不换。
+      // 账号级失败（429/402/401/502）换下一个池内账号重试；400 一类不换。
       // 换号只发生在流开始之前——一旦上游开始回 SSE，这轮对话就钉在这个账号上。
+      // 确认 6004 时先按账号×模型记录上游 resetAt 冷却，避免把请求重放到其他
+      // 账号上放大限流；其他可换号错误按 2 秒间隔逐个尝试（对齐 dsh 批次节奏）。
       for (let failover = 0; !result.ok && failover < FAILOVER_ATTEMPTS; failover++) {
         if (!SWITCHABLE_KINDS.has(result.kind) || controller.signal.aborted) break
+        if (isConfirmed6004(result)) {
+          if (options.stateDir !== undefined) {
+            await recordRateLimit({
+              stateDir: options.stateDir, region, model: realModelId,
+              account: accountIdOf(credential),
+              resetAtMs: parseUpstreamResetAt(String(result.message ?? '')),
+            })
+          }
+          break
+        }
         const next = await options.stores[region].rotate?.(credential, result.kind, realModelId)
         if (next === undefined || next === credential) break
+        if (failover > 0) await new Promise(resolve => setTimeout(resolve, FAILOVER_SPACING_MS))
+        if (controller.signal.aborted) break
         credential = next
         result = await client.chatStream(credential, prepared, controller.signal)
+      }
+      if (result.ok && options.stateDir !== undefined) {
+        await clearModelCooldown({ stateDir: options.stateDir, region, model: realModelId })
       }
       if (!result.ok) {
         // The client keeps the vendor-neutral message (tests pin that no

@@ -169,11 +169,14 @@ export class PooledRegionStore {
       }
       // dsh vault accounts are plugin-owned and refreshed by dsh itself; read
       // them read-only here (never refresh them: a refresh rotates the pair and
-      // signs dsh out). They are the fallback when desktop files are absent.
+      // signs dsh out). Re-read on each discovery so dsh's own refresh is seen.
       for (const entry of await readDshVaultAccounts(this.options.region)) {
         const fingerprint = accountFingerprint(this.options.region, entry.credential)
-        if (fingerprint !== undefined && !this.backupCredentials.has(fingerprint)) {
-          this.backupCredentials.set(fingerprint, entry.credential)
+        if (fingerprint !== undefined) {
+          const previous = this.backupCredentials.get(fingerprint)
+          if (previous === undefined || previous.accessToken !== entry.credential.accessToken) {
+            this.backupCredentials.set(fingerprint, entry.credential)
+          }
         }
       }
     })()
