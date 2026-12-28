@@ -2,6 +2,32 @@
 
 按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 组织，版本号遵循 [SemVer](https://semver.org/lang/zh-CN/)。
 
+## [2.16.0] - 2026-12-28
+
+**同步 dsh 5.43.5–5.43.10 的国际版目录对齐（#528）**：Global 目录改为按 WorkBuddy AI
+5.13.4 桌面客户端自己的 UA 单次读取，严格取 `agents[cli].models`、按显示名去重保留最低倍率，
+CLI 文档做 best-effort 价格覆盖。旧双通道 merge 保留为 `WORKBUDDY_GLOBAL_CATALOG_MODE=legacy` 回退。
+
+### Changed
+
+- `src/upstream.ts`：
+  - 新增 `globalDesktopCatalogUA()`（默认 `WorkBuddy/5.13.4 workbuddy-ai/5.13.4 CLI/2.185.0`，
+    `WORKBUDDY_GLOBAL_APP_VERSION` / `WORKBUDDY_GLOBAL_CATALOG_UA` 可覆盖）、
+    `dedupeByNameKeepingCheapest()`、`parseCatalogDocument(data, strictCliRoster)`。
+  - `fetchModels(global)` 默认 `desktop` 模式：严格桌面名册 → CLI 价格覆盖 → 显示名去重；
+    桌面读取失败显式降级到 legacy 双通道 merge，最差才读 `/v2`。过滤 `auto` / `default-model`
+    路由 id。
+  - 构造参数 `globalCatalogMode` 或环境变量 `WORKBUDDY_GLOBAL_CATALOG_MODE=legacy` 可回退。
+- `tests/upstream.test.ts`：legacy 测试显式传 `globalCatalogMode: 'legacy'`；新增桌面模式
+  去重 + CLI 价格覆盖 + 路由过滤用例。
+
+### Notes
+
+- 实测桌面 UA 返回 29 个去重模型（旧双通道 merge 为 45 个），与 dsh 客户端一致；免费模型
+  `Hy4.1 flash · x0.00`、`DeepSeek-V4.1-Flash · x0.00`。
+- dsh 5.43.5–5.43.10 其余改动均为 DSH 宿主/UI（ACP 入口、账号页别名、会话账号选择、零积分回填）
+  与 CN 猫猫旅行，本桥不适用；`luoxh8/workbuddy-connect` 无新提交。
+
 ## [2.15.0] - 2026-12-25
 
 **对齐 dsh 5.43.3/5.43.4 的 6004 连锁限流保护**：冷却按「账号 × 模型」、

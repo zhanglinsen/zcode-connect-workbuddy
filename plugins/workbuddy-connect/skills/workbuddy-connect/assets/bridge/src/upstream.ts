@@ -173,6 +173,57 @@ const CLIENT_UA = 'CLI/2.63.2 CodeBuddy/2.63.2'
 const PRODUCT_UA = 'WorkBuddy/5.8.3 WorkBuddy/5.8.3 CLI/2.161.0'
 const APP_CHANNEL_UA = 'WorkBuddy/5.8.3'
 const CATALOG_CLI_UA = 'CLI/2.63.2 CodeBuddy/2.63.2'
+
+/**
+ * WorkBuddy AI 5.13.x desktop client's `/v3/config` identity (dsh #528).
+ * A single request with this UA returns the same `agents[cli].models` roster the
+ * installed desktop app shows, instead of merging two older rosters.
+ */
+export const GLOBAL_DESKTOP_APP_VERSION = '5.13.4'
+const GLOBAL_DESKTOP_CLI_VERSION = '2.185.0'
+export const WORKBUDDY_GLOBAL_APP_VERSION_ENV = 'WORKBUDDY_GLOBAL_APP_VERSION'
+export const WORKBUDDY_GLOBAL_CATALOG_UA_ENV = 'WORKBUDDY_GLOBAL_CATALOG_UA'
+
+export function globalDesktopCatalogUA(env: NodeJS.ProcessEnv = process.env): string {
+  const override = env[WORKBUDDY_GLOBAL_CATALOG_UA_ENV]?.trim()
+  if (override !== undefined && override !== '') return override
+  const version = env[WORKBUDDY_GLOBAL_APP_VERSION_ENV]?.trim() || GLOBAL_DESKTOP_APP_VERSION
+  return `WorkBuddy/${version} workbuddy-ai/${version} CLI/${GLOBAL_DESKTOP_CLI_VERSION}`
+}
+
+/** Router ids are not real models; they resolve differently per request. */
+const ROUTER_MODEL_IDS = new Set(['auto', 'default-model'])
+
+/** Parse the raw credits string into a numeric multiplier, or Infinity when absent. */
+function creditMultiplierOf(model: WorkBuddyUpstreamModel): number {
+  const normalized = normalizeCredits(model.billing?.credits)
+  if (normalized === undefined) return Number.POSITIVE_INFINITY
+  const parsed = Number.parseFloat(normalized.replace(/^x?/iu, ''))
+  return Number.isFinite(parsed) ? parsed : Number.POSITIVE_INFINITY
+}
+
+/**
+ * De-duplicate a roster by display name, keeping the cheapest variant (dsh #528).
+ * Variants like `hy4.1-flash-paid` / `hy4.1-flash` share a display name, and the
+ * desktop client shows one row with the lowest multiplier. Ties keep first.
+ */
+export function dedupeByNameKeepingCheapest(
+  models: readonly WorkBuddyUpstreamModel[],
+): WorkBuddyUpstreamModel[] {
+  const byName = new Map<string, WorkBuddyUpstreamModel>()
+  const order: string[] = []
+  for (const model of models) {
+    const current = byName.get(model.name)
+    if (current === undefined) {
+      byName.set(model.name, model)
+      order.push(model.name)
+      continue
+    }
+    if (creditMultiplierOf(model) < creditMultiplierOf(current)) byName.set(model.name, model)
+  }
+  return order.map(name => byName.get(name)!)
+}
+
 /** The app version inside `PRODUCT_UA`, for headers that need it alone. */
 const APP_VERSION = PRODUCT_UA.match(/WorkBuddy\/([^\s]+)/u)?.[1] ?? '5.8.3'
 /**
@@ -721,7 +772,7 @@ function envelopeError(status: number, envelope: Envelope): Error {
  * resolves to nothing usable — a caller that wants fail-soft behavior catches
  * it and degrades to the next read, never to an empty region.
  */
-export function parseCatalogDocument(data: Record<string, unknown>): readonly WorkBuddyUpstreamModel[] {
+export function parseCatalogDocument(data: Record<string, unknown>, strictCliRoster = false): readonly WorkBuddyUpstreamModel[] {
   const rawModels = Array.isArray(data['models']) ? data['models'] : []
   const agents = Array.isArray(data['agents']) ? data['agents'] : []
   let cliIds: readonly string[] | undefined
@@ -785,13 +836,17 @@ export function mergeModelRosters(
 
 export class WorkBuddyUpstreamClient {
   private readonly deviceResolver: ((credential: WorkBuddyCredential) => Promise<WorkBuddyDeviceHeaders>) | undefined
+  /** Global catalog mode: `desktop` (5.13.4 UA, default) or `legacy` (two-channel merge). */
+  readonly globalCatalogMode: 'desktop' | 'legacy'
 
   /**
    * `device` 注入设备头解析（默认不注入 = 永不发设备头）。桥在 serve 时把
    * `deviceHeadersFor(stateDir, credential)` 传进来；测试传自己的桩。
    */
-  constructor(options: { device?: (credential: WorkBuddyCredential) => Promise<WorkBuddyDeviceHeaders> } = {}) {
+  constructor(options: { device?: (credential: WorkBuddyCredential) => Promise<WorkBuddyDeviceHeaders>, globalCatalogMode?: 'desktop' | 'legacy' } = {}) {
     this.deviceResolver = options.device
+    const envMode = process.env['WORKBUDDY_GLOBAL_CATALOG_MODE']?.trim().toLowerCase()
+    this.globalCatalogMode = options.globalCatalogMode ?? (envMode === 'legacy' ? 'legacy' : 'desktop')
   }
 
   private async devicePair(credential: WorkBuddyCredential): Promise<WorkBuddyDeviceHeaders> {
@@ -852,27 +907,67 @@ export class WorkBuddyUpstreamClient {
   /** GET the personal model catalog and keep the `cli` agent's models only. */
   async fetchModels(credential: WorkBuddyCredential): Promise<readonly WorkBuddyUpstreamModel[]> {
     if (regionOf(credential.domain) === 'global') {
-      // 国际区：/v3/config 按客户端渠道作答，CLI 渠道与 app 渠道的名册互不为
-      // 超集（上游实测：`fast-model` 等只在 CLI 渠道、`hy4free` 等只在 app 渠道），
-      // 所以各读一次再按 id 合并；任一渠道失败即单边降级，两边都失败才落到旧
-      // /v2 目录——降级不会把区域打空。
-      let cliRoster: readonly WorkBuddyUpstreamModel[] | undefined
-      let appRoster: readonly WorkBuddyUpstreamModel[] | undefined
-      try {
-        cliRoster = await this.readCatalog(credential, CATALOG_CONFIG_PATH, CATALOG_CLI_UA, 'global')
-      } catch {
-        cliRoster = undefined
+      if (this.globalCatalogMode === 'legacy') {
+        // Legacy rollback: two-channel merge of the CLI and app rosters.
+        let cliRoster: readonly WorkBuddyUpstreamModel[] | undefined
+        let appRoster: readonly WorkBuddyUpstreamModel[] | undefined
+        try { cliRoster = await this.readCatalog(credential, CATALOG_CONFIG_PATH, CATALOG_CLI_UA, 'global') } catch { cliRoster = undefined }
+        try { appRoster = await this.readCatalog(credential, CATALOG_CONFIG_PATH, APP_CHANNEL_UA, 'global') } catch { appRoster = undefined }
+        if (cliRoster !== undefined && appRoster !== undefined) return mergeModelRosters(cliRoster, appRoster)
+        if (cliRoster !== undefined) return cliRoster
+        if (appRoster !== undefined) return appRoster
+        return await this.readLegacyModels(credential, LEGACY_V2_MODELS_PATH)
       }
-      try {
-        appRoster = await this.readCatalog(credential, CATALOG_CONFIG_PATH, APP_CHANNEL_UA, 'global')
-      } catch {
-        appRoster = undefined
+      // dsh #528: the desktop document (5.13.4 UA) selects the ROSTER with a
+      // strict `agents[cli].models`, de-duplicated by display name (cheapest
+      // variant wins). The legacy CLI document is read as a best-effort PRICE
+      // overlay so settled multipliers stay accurate. On desktop failure we
+      // degrade to the legacy two-channel merge rather than emptying the region.
+      const readChannel = async (userAgent: string, strict = false): Promise<readonly WorkBuddyUpstreamModel[]> => {
+        const response = await fetch(`${chatBase(credential)}${CATALOG_CONFIG_PATH}`, {
+          headers: {
+            'Authorization': `Bearer ${credential.accessToken}`,
+            'Accept': 'application/json',
+            ...catalogIdentityHeaders(credential),
+            'X-Product': 'SaaS',
+            'X-Requested-With': 'XMLHttpRequest',
+            'Connection': 'close',
+            'User-Agent': userAgent,
+          },
+          signal: AbortSignal.timeout(JSON_TIMEOUT_MS),
+        })
+        const envelope = await readEnvelope(response)
+        if (!response.ok || envelope.code !== 0) throw envelopeError(response.status, envelope)
+        const data = typeof envelope.data === 'object' && envelope.data !== null
+          ? envelope.data as Record<string, unknown>
+          : {}
+        return parseCatalogDocument(data, strict)
       }
-      if (cliRoster !== undefined && appRoster !== undefined) return mergeModelRosters(cliRoster, appRoster)
-      // CLI 渠道的名册正是 chat 结算用的那份价格表，单独可用时优先保留。
-      if (cliRoster !== undefined) return cliRoster
-      if (appRoster !== undefined) return appRoster
-      return await this.readLegacyModels(credential, LEGACY_V2_MODELS_PATH)
+      let desktopRoster: readonly WorkBuddyUpstreamModel[]
+      try {
+        desktopRoster = await readChannel(globalDesktopCatalogUA(), true)
+      } catch {
+        let cliRoster: readonly WorkBuddyUpstreamModel[] | undefined
+        let appRoster: readonly WorkBuddyUpstreamModel[] | undefined
+        try { cliRoster = await readChannel(CATALOG_CLI_UA) } catch { cliRoster = undefined }
+        try { appRoster = await readChannel(APP_CHANNEL_UA) } catch { appRoster = undefined }
+        if (cliRoster !== undefined && appRoster !== undefined) return mergeModelRosters(cliRoster, appRoster)
+        if (cliRoster !== undefined) return cliRoster
+        if (appRoster !== undefined) return appRoster
+        return await this.readLegacyModels(credential, LEGACY_V2_MODELS_PATH)
+      }
+      let priced = desktopRoster
+      try {
+        const cliPriced = await readChannel(CATALOG_CLI_UA)
+        const cliPrices = new Map(cliPriced.map(model => [model.id, model.billing?.credits]))
+        priced = desktopRoster.map(model => {
+          const cliPrice = cliPrices.get(model.id)
+          return cliPrice === undefined ? model : { ...model, billing: { ...model.billing, credits: cliPrice, free: normalizeCredits(cliPrice) !== undefined && /^x?0\.0+$/u.test(normalizeCredits(cliPrice)!) } }
+        })
+      } catch {
+        // Best-effort price overlay: keep desktop document credits.
+      }
+      return dedupeByNameKeepingCheapest(priced.filter(model => !ROUTER_MODEL_IDS.has(model.id)))
     }
     // 国内区：先以 app 身份读 /v3/config（官方客户端自己消费的文档，名册最全），
     // 逐步降级到 /v2、再降级到 /console——最后一级是本插件一直实测在跑的旧形状。

@@ -111,7 +111,7 @@ test('global discovery reads /v3/config per client channel and merges the two ro
     return Response.json(catalogBody(ua === 'WorkBuddy/5.8.3' ? ['app-only'] : ['cli-only']))
   })
   try {
-    const client = new WorkBuddyUpstreamClient()
+    const client = new WorkBuddyUpstreamClient({ globalCatalogMode: 'legacy' })
     const models = await client.fetchModels(credential('www.workbuddy.ai'))
     assert.deepEqual(calls.map(call => call.url), [
       'https://www.workbuddy.ai/v3/config',
@@ -136,7 +136,7 @@ test('global discovery degrades to the surviving channel and finally to the lega
     return Response.json(catalogBody(['app-only']))
   })
   try {
-    const client = new WorkBuddyUpstreamClient()
+    const client = new WorkBuddyUpstreamClient({ globalCatalogMode: 'legacy' })
     const models = await client.fetchModels(credential('www.workbuddy.ai'))
     assert.deepEqual(models.map(model => model.id), ['app-only'])
     assert.equal(calls.length, 2)
@@ -147,7 +147,7 @@ test('global discovery degrades to the surviving channel and finally to the lega
     return new Response('down', { status: 502 })
   })
   try {
-    const client = new WorkBuddyUpstreamClient()
+    const client = new WorkBuddyUpstreamClient({ globalCatalogMode: 'legacy' })
     const models = await client.fetchModels(credential('www.workbuddy.ai'))
     assert.deepEqual(second.calls.map(call => call.url), [
       'https://www.workbuddy.ai/v3/config',
@@ -349,5 +349,42 @@ test('global codebuddy.ai credentials use the codebuddy.ai gateway', async () =>
     const client = new WorkBuddyUpstreamClient()
     await client.fetchModels(credential('www.codebuddy.ai'))
     assert.ok(calls.every(call => call.url.startsWith('https://www.codebuddy.ai/')))
+  } finally { restore() }
+})
+
+test('global desktop catalog mode selects 5.13.4 UA, dedupes by name and overlays CLI prices', async () => {
+  const desktop = {
+    code: 0,
+    data: {
+      models: [
+        { id: 'hy4.1-flash', name: 'Hy4.1 flash', credits: 'x0.00', maxInputTokens: 960000, maxOutputTokens: 64000 },
+        { id: 'hy4.1-flash-paid', name: 'Hy4.1 flash', credits: 'x0.03', maxInputTokens: 960000, maxOutputTokens: 64000 },
+        { id: 'deepseek-v4.1-flash', name: 'DeepSeek-V4.1-Flash', credits: 'x0.11', maxInputTokens: 1000000, maxOutputTokens: 128000 },
+        { id: 'default-model', name: 'Auto', credits: '', maxInputTokens: 176000, maxOutputTokens: 24000 },
+      ],
+      agents: [{ name: 'cli', models: ['hy4.1-flash', 'hy4.1-flash-paid', 'deepseek-v4.1-flash', 'default-model'] }],
+    },
+  }
+  const cli = {
+    code: 0,
+    data: {
+      models: [
+        { id: 'deepseek-v4.1-flash', name: 'DeepSeek-V4.1-Flash', credits: 'x0.00', maxInputTokens: 1000000, maxOutputTokens: 128000 },
+      ],
+      agents: [{ name: 'cli', models: ['deepseek-v4.1-flash'] }],
+    },
+  }
+  const { calls, restore } = interceptFetch(({ init }) => {
+    const ua = headerOf(init, 'User-Agent')
+    return Response.json(ua.startsWith('WorkBuddy/5.13.4') ? desktop : cli)
+  })
+  try {
+    const client = new WorkBuddyUpstreamClient()
+    const models = await client.fetchModels(credential('www.workbuddy.ai'))
+    assert.equal(headerOf(calls[0].init, 'User-Agent'), 'WorkBuddy/5.13.4 workbuddy-ai/5.13.4 CLI/2.185.0')
+    // Deduped by display name, router excluded, CLI price overlay makes deepseek free.
+    assert.deepEqual(models.map(m => m.id), ['hy4.1-flash', 'deepseek-v4.1-flash'])
+    assert.equal(models[0]?.billing?.credits, 'x0.00')
+    assert.equal(models[1]?.billing?.credits, 'x0.00')
   } finally { restore() }
 })
