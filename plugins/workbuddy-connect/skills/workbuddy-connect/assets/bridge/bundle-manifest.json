@@ -18,7 +18,7 @@
     "scripts/Run-Bridge.ps1": "ca5c43b4f73932f65cbdf85bf6382414b7c1814041b24820c4e22557ac2663e1",
     "scripts/Start-Bridge.ps1": "eac2aff3cd23e6da6867775a0fdf47940e63d817b64ddf0ecc8f17317e0b9845",
     "scripts/Uninstall.ps1": "77e2f2ccd530b155acae822bf8a492ca85c0b462b3de57f84106b276349bcea2",
-    "scripts/Watch-Upstream.ps1": "0cf264f76fada7018e8382d1ee2a332cc81dfca9119277204c32a3ee6f8a9603",
+    "scripts/Watch-Upstream.ps1": "6902f92aad321be9516e8f27635f988287d2bb99091616e0166bbf3d6f51c5f2",
     "scripts/macos/install-macos.sh": "0d2962e1844c15be20d19465e21b5b1d15ac09ca3133223d633e92212e228f7c",
     "scripts/macos/uninstall-macos.sh": "8f27c0576f7ff83201724bdbc90ca93cc3b6284a3ecba8381ae1308469e11c10",
     "src/auth.ts": "19e8a8b81896d261c98c4e34bc1699f7ebff697f3625280b0b87ffbc69e56c65",
