@@ -438,6 +438,14 @@ powershell -ExecutionPolicy Bypass -File "$BRIDGE/scripts/Install-DailyRefreshTa
 - **日志**：`<stateDir>/daily-refresh.log`（UTF-8 文本，不含 token），运行结果写在任务元数据
   `daily-refresh-task.json`。ZCode 在每次打开新会话/模型选择器时会读取已更新的
   `provider_config.json`（已打开的会话需重启 ZCode 或重开窗口才能看到新模型）。
+- **上游代码变更观察（只读、不自动合并）**：同一任务每天顺带跑一次 `Watch-Upstream.ps1`，
+  对 `dingminhua/dsh-connect-workbuddy` 的本地只读克隆做 `git fetch` + 差异分诊，
+  只检查我们真正镜像的 `src/*.ts` 文件清单，把结果写到
+  `<stateDir>/upstream-watch.json`（`newCommits` / `changedWatchedFiles` / `relevantCommits`，
+  仅提交标题，不含 diff 或凭据）。发现变化时人工决定是否移植，绝不自动 checkout/合并/发版：
+  把第三方仓库自动合进生产等于把供应链交给别人，且绝大多数提交属于 DSH 宿主 UI，不该触发升级。
+  核对并移植完成后运行 `Watch-Upstream.ps1 -Acknowledge` 推进基线。
+  若本机没有该克隆，报告 `clone-missing` 且不影响日常刷新。
 
 ## 设备指纹（虚拟派生档，可选，默认关）
 

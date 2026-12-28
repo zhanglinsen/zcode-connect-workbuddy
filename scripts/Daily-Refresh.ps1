@@ -134,6 +134,20 @@ try {
         }
     }
 
+    # 4. Read-only upstream code watch: report mirroring candidates, never merge
+    #    or deploy third-party code automatically. Failures are non-fatal.
+    $watchScript = Join-Path $PSScriptRoot 'Watch-Upstream.ps1'
+    if (Test-Path -LiteralPath $watchScript -PathType Leaf) {
+        & $watchScript -StateDir $resolvedState 2>$null | Out-Null
+        try {
+            $watch = Get-Content -LiteralPath (Join-Path $resolvedState 'upstream-watch.json') -Raw | ConvertFrom-Json
+            Write-RefreshLog "upstream-watch: status=$($watch.status) newCommits=$($watch.newCommits) watchedFilesChanged=$(@($watch.changedWatchedFiles).Count)"
+            if ($watch.status -eq 'ok' -and @($watch.changedWatchedFiles).Count -gt 0) {
+                Write-RefreshLog "upstream-watch: review $(Join-Path $resolvedState 'upstream-watch.json')"
+            }
+        } catch { Write-RefreshLog 'upstream-watch: report unreadable' }
+    }
+
     Write-RefreshLog ("done failures=" + $failures)
     exit ([int]([Math]::Min($failures, 1)))
 } finally {

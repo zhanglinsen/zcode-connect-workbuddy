@@ -2,6 +2,29 @@
 
 按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 组织，版本号遵循 [SemVer](https://semver.org/lang/zh-CN/)。
 
+## [2.17.0] - 2026-12-28
+
+**上游代码变更观察（只读分诊，不自动合并）**：每日刷新任务现在顺带检查上游
+`dsh-connect-workbuddy` 是否有触及本桥镜像文件的提交，写一份可执行的简报，
+让「今天是否有需要同步的代码」不再靠人工想起去 `git fetch`。
+
+### Added
+
+- `scripts/Watch-Upstream.ps1`：对上游本地只读克隆做 `git fetch origin` + `git diff/log`
+  （只读，绝不 checkout/merge/安装依赖/执行上游代码），按 15 个我们真正镜像的
+  `src/*.ts` 文件清单分诊，输出 `<stateDir>/upstream-watch.json`（仅提交标题与文件路径，
+  不含 diff/凭据）。基线存在 `<stateDir>/upstream-watch-baseline.json`，
+  人工核对移植后用 `-Acknowledge` 推进；缺克隆/缺 git 时降级为 `clone-missing`/`git-missing`，
+  不影响日常刷新。
+- `Daily-Refresh.ps1` 第 4 步调用Watch 脚本并把汇总写进 `daily-refresh.log`；
+  `build-plugin.mjs` 把新脚本纳入自包含 bundle；README 说明分工原则。
+
+### Notes
+
+- 分层原则：**数据层自动同步**（模型目录/倍率/别名、签到），**代码层只检测+分诊**。
+  自动 `git pull` + 自动发版等于把第三方仓库当供应链直接接进无人值守的生产环境，
+  一个不兼容提交或误发就会直接上线；且上游绝大多数提交属于 DSH 宿主 UI，不该触发升级。
+
 ## [2.16.0] - 2026-12-28
 
 **同步 dsh 5.43.5–5.43.10 的国际版目录对齐（#528）**：Global 目录改为按 WorkBuddy AI
