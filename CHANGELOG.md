@@ -2,6 +2,13 @@
 
 按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 组织，版本号遵循 [SemVer](https://semver.org/lang/zh-CN/)。
 
+## [2.18.0] - 2026-12-28
+
+**`/status` 透出池成员摘要**：`PooledRegionStore.status()` 早已返回 `pool` 数组
+（指纹前 8 位 + 是否可用），但 `/status` 路由只挑了 `state/domain/expiresAtMs` 三个字段，
+导致外部巡检看不到池是否已启用与有多少可用账号。现在原样透出 `pool` 字段，
+便于核验默认开启的自动换号是否真的在生效。
+
 ## [2.17.0] - 2026-12-28
 
 **上游代码变更观察（只读分诊，不自动合并）**：每日刷新任务现在顺带检查上游

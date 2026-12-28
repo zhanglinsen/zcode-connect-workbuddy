@@ -227,7 +227,7 @@ export function createBridge(options: BridgeOptions) {
       if (req.method === 'GET' && path === '/status') {
         const regions = Object.fromEntries(await Promise.all((['cn', 'global'] as const).map(async region => {
           const status = await options.stores[region].status()
-          return [region, { state: status.state, domain: status.domain, expiresAtMs: status.expiresAtMs }]
+          return [region, { state: status.state, domain: status.domain, expiresAtMs: status.expiresAtMs, ...(status.pool === undefined ? {} : { pool: status.pool }) }]
         })))
         json(res, 200, {
           regions,
