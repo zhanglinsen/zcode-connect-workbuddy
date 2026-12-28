@@ -2,6 +2,21 @@
 
 按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 组织，版本号遵循 [SemVer](https://semver.org/lang/zh-CN/)。
 
+## [2.19.0] - 2026-12-28
+
+**修复 6004 账号级冷却误拦整模型**：请求前的预检把「当前账号的 resetAt」当成整模型暂停
+直接返回 429，没有尝试其他可用账号——而 CN 的 `Hy4.1 flash · x0.00` 当时另一个账号
+（生活因你而火热）明明可用。现在只有模型级级联暂停才本地拒绝；账号级 resetAt 视为
+该账号×模型不可用，调用 `rotate()` 换下一个可用账号后再发请求，全部不可用才 429。
+
+### Changed
+
+- `src/server.ts`：预检拆成两层——`checkCooldown(无 account)` 查模型级暂停（命中直接 429，
+  不重放）；命中当前账号 resetAt 时 `rotate()` 换号（最多 `FAILOVER_ATTEMPTS` 次），
+  无可用账号再返回 429 并带 `Retry-After`。
+- `tests/server.test.ts`：新增用例覆盖「账号级 resetAt → 换号成功」与「模型级暂停 → 本地 429
+  不发上游」。
+
 ## [2.18.0] - 2026-12-28
 
 **`/status` 透出池成员摘要**：`PooledRegionStore.status()` 早已返回 `pool` 数组

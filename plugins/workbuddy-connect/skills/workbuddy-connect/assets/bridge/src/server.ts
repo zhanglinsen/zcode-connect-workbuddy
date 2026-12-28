@@ -316,18 +316,39 @@ export function createBridge(options: BridgeOptions) {
         fail(res, 413, 'request_too_large', `Request is ${shaped.bytesOut} bytes after local image shaping, over this bridge's ${shapeOptions.maxBytes}-byte budget; send fewer images or raise WORKBUDDY_SHAPE_MAX_BYTES`); return
       }
       const prepared = prepareChatBody(JSON.stringify(chat))
-      // Cross-account 6004 cascade guard: if this model is currently paused (or
-      // this account's server-stated reset time has not passed), fail locally
-      // without replaying the request against other accounts.
+      // Cross-account 6004 cascade guard:
+      //  - a MODEL-wide pause (after a confirmed 6004 on this model) blocks the
+      //    request locally without replaying it against other accounts;
+      //  - an ACCOUNT-specific reset time (6004 is account × model) does NOT
+      //    block the model: exclude that account and rotate to the next usable
+      //    pool member before sending.
       let result: Awaited<ReturnType<WorkBuddyUpstreamClient['chatStream']>> | undefined
       if (options.stateDir !== undefined) {
-        const pausedUntil = await checkCooldown({ stateDir: options.stateDir, region, model: realModelId, account: accountIdOf(credential) })
-        if (pausedUntil !== undefined) {
-          fail(res, 429, 'soft_rate', `WorkBuddy ${region} paused ${realModelId} until ${new Date(pausedUntil).toISOString()} (6004 cascade guard)`, {
+        const modelPausedUntil = await checkCooldown({ stateDir: options.stateDir, region, model: realModelId })
+        if (modelPausedUntil !== undefined) {
+          fail(res, 429, 'soft_rate', `WorkBuddy ${region} paused ${realModelId} until ${new Date(modelPausedUntil).toISOString()} (6004 cascade guard)`, {
             'x-should-retry': 'false',
-            'retry-after': String(Math.max(1, Math.ceil((pausedUntil - Date.now()) / 1000))),
+            'retry-after': String(Math.max(1, Math.ceil((modelPausedUntil - Date.now()) / 1000))),
           })
           return
+        }
+        let rotated = 0
+        for (;;) {
+          const accountResetUntil = await checkCooldown({ stateDir: options.stateDir, region, model: realModelId, account: accountIdOf(credential) })
+          if (accountResetUntil === undefined) break
+          const next = rotated >= FAILOVER_ATTEMPTS
+            ? undefined
+            : await options.stores[region].rotate?.(credential, 'soft_rate', realModelId)
+          if (next === undefined || next === credential) {
+            fail(res, 429, 'soft_rate', `WorkBuddy ${region} account is rate-limited for ${realModelId} until ${new Date(accountResetUntil).toISOString()}`, {
+              'x-should-retry': 'false',
+              'retry-after': String(Math.max(1, Math.ceil((accountResetUntil - Date.now()) / 1000))),
+            })
+            return
+          }
+          credential = next
+          rotated += 1
+          if (controller.signal.aborted) return
         }
       }
       result = await client.chatStream(credential, prepared, controller.signal)

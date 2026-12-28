@@ -305,3 +305,48 @@ test('a display-label alias resolves to the real upstream model id; the label ne
   await direct.json()
   assert.equal(seen[1].model, 'sample')
 })
+
+test('6004 guard: account-level reset rotates to another account; model-wide pause blocks locally', async t => {
+  const { mkdtemp, rm } = await import('node:fs/promises')
+  const { join } = await import('node:path')
+  const { recordRateLimit } = await import('../src/cooldown.ts')
+  const dir = await mkdtemp(join(process.cwd(), '.test-guard-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const calls: string[] = []
+  const credA = { domain: 'cn', uid: 'uid-a', accessToken: 'a', refreshToken: '', expiresAtMs: Date.now() + 3600_000 }
+  const credB = { domain: 'cn', uid: 'uid-b', accessToken: 'b', refreshToken: '', expiresAtMs: Date.now() + 3600_000 }
+  const guardStores = {
+    cn: {
+      async resolve() { return credA },
+      async status() { return { state: 'signed-in', domain: 'cn' } },
+      async rotate() { return credB },
+    },
+    global: stores.global,
+  } as any
+  const bridge = createBridge({
+    port: 0, token, stateDir: dir, stores: guardStores,
+    client: {
+      async fetchModels() { return [model] },
+      async fetchCredits() { return { total: 0, accounts: [] } },
+      async chatStream(c: any) { calls.push(c.uid); return { ok: true, response: sse(textChunks) } },
+    },
+  })
+  const url = await bridge.listen()
+  t.after(() => bridge.close())
+
+  // Account A is rate-limited only for this model (resetAt 1h out); the
+  // model-wide pause already expired -> rotate to account B and succeed.
+  await recordRateLimit({ stateDir: dir, region: 'cn', model: 'sample', account: 'uid-a', resetAtMs: Date.now() + 3_600_000, nowMs: Date.now() - 10 * 60_000 })
+  const ok = await fetch(`${url}/cn/v1/responses`, { method: 'POST', headers, body: JSON.stringify({ model: 'sample', input: 'test' }) })
+  assert.equal(ok.status, 200)
+  await ok.json()
+  assert.deepEqual(calls, ['uid-b'])
+
+  // Model-wide cascade pause (fresh 6004) blocks without any upstream call.
+  await recordRateLimit({ stateDir: dir, region: 'cn', model: 'sample', account: 'uid-c', nowMs: Date.now() })
+  const blocked = await fetch(`${url}/cn/v1/responses`, { method: 'POST', headers, body: JSON.stringify({ model: 'sample', input: 'test' }) })
+  assert.equal(blocked.status, 429)
+  const body = await blocked.json()
+  assert.equal(body.error.code, 'soft_rate')
+  assert.deepEqual(calls, ['uid-b'])
+})
