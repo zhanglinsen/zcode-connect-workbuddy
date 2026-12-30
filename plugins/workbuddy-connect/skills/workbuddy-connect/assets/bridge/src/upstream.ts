@@ -203,13 +203,16 @@ function creditMultiplierOf(model: WorkBuddyUpstreamModel): number {
 }
 
 /**
- * De-duplicate a roster by display name, keeping the cheapest variant unless
- * `keepIds` explicitly selects several variants of that name (dsh #564).
+ * De-duplicate a roster by display name, keeping the cheapest variant plus —
+ * when that cheapest is free (0x) — the cheapest finite positive-price paid
+ * fallback alongside it (dsh #587 / #588). `keepIds` (dsh #564) wins over both:
+ * every explicitly enabled variant in a name group survives in upstream order.
  *
- * Variants like `hy4.1-flash` (free) and `hy4.1-flash-paid` share a display name.
- * Without `keepIds` they collapse to the cheapest variant (dsh #528); when the
- * caller explicitly keeps both, dropping the paid twin removes the credit-backed
- * fallback exactly when the free window quota runs out.
+ * A free-only row disappears from credit-backed continuation once its window
+ * quota is exhausted (`deepseek-v4.1-flash` 0x hiding `deepseek-v4.1-flash-sg`
+ * 0.03x). Keeping ONLY the cheapest finite positive tier adds at most one paid
+ * fallback per free group without resurrecting stale higher-priced variants;
+ * unknown/unparsable credits (Infinity) are not treated as a paid tier.
  */
 export function dedupeByNameKeepingCheapest(
   models: readonly WorkBuddyUpstreamModel[],
@@ -235,7 +238,18 @@ export function dedupeByNameKeepingCheapest(
     for (const model of group.slice(1)) {
       if (creditMultiplierOf(model) < creditMultiplierOf(cheapest)) cheapest = model
     }
-    return [cheapest]
+    const paidFallback = creditMultiplierOf(cheapest) === 0
+      ? group
+        .filter(model => {
+          const price = creditMultiplierOf(model)
+          return Number.isFinite(price) && price > 0
+        })
+        .reduce<WorkBuddyUpstreamModel | undefined>(
+          (best, model) => best === undefined || creditMultiplierOf(model) < creditMultiplierOf(best) ? model : best,
+          undefined,
+        )
+      : undefined
+    return paidFallback === undefined ? [cheapest] : [cheapest, paidFallback]
   })
 }
 
@@ -1002,9 +1016,9 @@ export class WorkBuddyUpstreamClient {
     // 每条成功路径都 best-effort 合并企业自定义模型（dsh #578）：`custom:*` 只由
     // 企业作用域 `/console/enterprises/<enterpriseId>/config/models` 发布。
     const attempts: readonly Array<() => Promise<readonly WorkBuddyUpstreamModel[]>> = [
-      () => this.readCatalog(credential, CATALOG_CONFIG_PATH, PRODUCT_UA, 'cn'),
-      () => this.readCatalog(credential, LEGACY_V2_MODELS_PATH, PRODUCT_UA, 'cn'),
-      () => this.readLegacyModels(credential, CN_CONSOLE_MODELS_PATH),
+      () => this.readCatalog(credential, CATALOG_CONFIG_PATH, PRODUCT_UA, 'cn').then(rows => dedupeByNameKeepingCheapest(rows, keepIds)),
+      () => this.readCatalog(credential, LEGACY_V2_MODELS_PATH, PRODUCT_UA, 'cn').then(rows => dedupeByNameKeepingCheapest(rows, keepIds)),
+      () => this.readLegacyModels(credential, CN_CONSOLE_MODELS_PATH).then(rows => dedupeByNameKeepingCheapest(rows, keepIds)),
     ]
     let lastError: unknown = new Error('workbuddy model catalog unavailable')
     for (const attempt of attempts) {

@@ -385,10 +385,10 @@ test('global desktop catalog mode selects 5.13.4 UA, dedupes by name and overlay
     const client = new WorkBuddyUpstreamClient()
     const models = await client.fetchModels(credential('www.workbuddy.ai'))
     assert.equal(headerOf(calls[0].init, 'User-Agent'), 'WorkBuddy/5.13.4 workbuddy-ai/5.13.4 CLI/2.185.0')
-    // Deduped by display name, router excluded, CLI price overlay makes deepseek free.
-    assert.deepEqual(models.map(m => m.id), ['hy4.1-flash', 'deepseek-v4.1-flash'])
+    // Deduped by display name (free + cheapest paid fallback, dsh #587), router excluded.
+    assert.deepEqual(models.map(m => m.id), ['hy4.1-flash', 'hy4.1-flash-paid', 'deepseek-v4.1-flash'])
     assert.equal(models[0]?.billing?.credits, 'x0.00')
-    assert.equal(models[1]?.billing?.credits, 'x0.00')
+    assert.equal(models[2]?.billing?.credits, 'x0.00')
   } finally { restore() }
 })
 
@@ -466,7 +466,7 @@ test('dedupeByNameKeepingCheapest keeps all explicitly enabled variants and fold
     { id: 'other-a', name: 'Other', billing: { credits: 'x0.10' } },
     { id: 'other-b', name: 'Other', billing: { credits: 'x0.50' } },
   ] as any
-  assert.deepEqual(dedupeByNameKeepingCheapest(rows).map((m: any) => m.id), ['free', 'other-a'])
+  assert.deepEqual(dedupeByNameKeepingCheapest(rows).map((m: any) => m.id), ['free', 'paid', 'other-a'])
   assert.deepEqual(dedupeByNameKeepingCheapest(rows, ['paid']).map((m: any) => m.id), ['paid', 'other-a'])
   assert.deepEqual(dedupeByNameKeepingCheapest(rows, ['paid', 'free']).map((m: any) => m.id), ['free', 'paid', 'other-a'])
 })
@@ -487,5 +487,29 @@ test('global catalog passes keepIds to dedupeByNameKeepingCheapest so paid twin 
     const client = new WorkBuddyUpstreamClient()
     const models = await client.fetchModels(credential('www.workbuddy.ai'), { keepIds: ['hy4.1-flash-paid'] })
     assert.deepEqual(models.map(m => m.id), ['hy4.1-flash-paid'])
+  } finally { restore() }
+})
+
+test('CN catalog folds same-name variants with cheapest finite paid fallback and keepIds override (dsh #588)', async () => {
+  const cnBody = {
+    code: 0,
+    data: {
+      models: [
+        { id: 'hy4.1-flash', name: 'Hy4.1 flash', credits: 'x0.00', maxInputTokens: 960000, maxOutputTokens: 64000 },
+        { id: 'hy4.1-flash-paid', name: 'Hy4.1 flash', credits: 'x0.03', maxInputTokens: 960000, maxOutputTokens: 64000 },
+        { id: 'hy4.1-flash-vip', name: 'Hy4.1 flash', credits: 'x0.50', maxInputTokens: 960000, maxOutputTokens: 64000 },
+        { id: 'unknown-a', name: 'Unknown Group', maxInputTokens: 1000, maxOutputTokens: 100 },
+        { id: 'unknown-b', name: 'Unknown Group', maxInputTokens: 1000, maxOutputTokens: 100 },
+      ],
+      agents: [{ name: 'cli', models: ['hy4.1-flash', 'hy4.1-flash-paid', 'hy4.1-flash-vip', 'unknown-a', 'unknown-b'] }],
+    },
+  }
+  const { restore } = interceptFetch(() => Response.json(cnBody))
+  try {
+    const client = new WorkBuddyUpstreamClient()
+    const folded = await client.fetchModels(credential('www.codebuddy.cn'))
+    assert.deepEqual(folded.map(m => m.id), ['hy4.1-flash', 'hy4.1-flash-paid', 'unknown-a'])
+    const kept = await client.fetchModels(credential('www.codebuddy.cn'), { keepIds: ['hy4.1-flash-vip'] })
+    assert.deepEqual(kept.map(m => m.id), ['hy4.1-flash-vip', 'unknown-a'])
   } finally { restore() }
 })
