@@ -204,6 +204,22 @@ function responsesStatus(finish: ChatFinish): 'completed' | 'incomplete' {
   return finish === 'length' ? 'incomplete' : 'completed'
 }
 
+/**
+ * A `finish_reason=stop` response that delivered neither visible text nor a
+ * tool call (dsh #574: upstream occasionally ends after reasoning only).
+ * Counting reasoning items as content would make a host treat an empty answer
+ * as a normal completion and never retry it.
+ */
+export function isReasoningOnlyStop(completion: Record<string, any>): boolean {
+  const choice = Array.isArray(completion?.['choices']) ? completion['choices'][0] : undefined
+  if (!isRecord(choice) || choice['finish_reason'] !== 'stop') return false
+  const message = isRecord(choice['message']) ? choice['message'] : {}
+  const hasText = typeof message['content'] === 'string' && message['content'].trim() !== ''
+  const calls = message['tool_calls']
+  const hasCalls = Array.isArray(calls) && calls.length > 0
+  return !hasText && !hasCalls
+}
+
 function responsesUsage(usage: any, fallbackOutput = 0): Record<string, any> {
   const input = typeof usage?.prompt_tokens === 'number' ? usage.prompt_tokens : 0
   const output = typeof usage?.completion_tokens === 'number' ? usage.completion_tokens : fallbackOutput

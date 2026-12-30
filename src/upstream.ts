@@ -203,25 +203,40 @@ function creditMultiplierOf(model: WorkBuddyUpstreamModel): number {
 }
 
 /**
- * De-duplicate a roster by display name, keeping the cheapest variant (dsh #528).
- * Variants like `hy4.1-flash-paid` / `hy4.1-flash` share a display name, and the
- * desktop client shows one row with the lowest multiplier. Ties keep first.
+ * De-duplicate a roster by display name, keeping the cheapest variant unless
+ * `keepIds` explicitly selects several variants of that name (dsh #564).
+ *
+ * Variants like `hy4.1-flash` (free) and `hy4.1-flash-paid` share a display name.
+ * Without `keepIds` they collapse to the cheapest variant (dsh #528); when the
+ * caller explicitly keeps both, dropping the paid twin removes the credit-backed
+ * fallback exactly when the free window quota runs out.
  */
 export function dedupeByNameKeepingCheapest(
   models: readonly WorkBuddyUpstreamModel[],
+  keepIds: readonly string[] = [],
 ): WorkBuddyUpstreamModel[] {
-  const byName = new Map<string, WorkBuddyUpstreamModel>()
+  const kept = new Set(keepIds)
+  const groups = new Map<string, WorkBuddyUpstreamModel[]>()
   const order: string[] = []
   for (const model of models) {
-    const current = byName.get(model.name)
-    if (current === undefined) {
-      byName.set(model.name, model)
+    const group = groups.get(model.name)
+    if (group === undefined) {
+      groups.set(model.name, [model])
       order.push(model.name)
-      continue
+    } else {
+      group.push(model)
     }
-    if (creditMultiplierOf(model) < creditMultiplierOf(current)) byName.set(model.name, model)
   }
-  return order.map(name => byName.get(name)!)
+  return order.flatMap(name => {
+    const group = groups.get(name)!
+    const enabled = group.filter(model => kept.has(model.id))
+    if (enabled.length > 0) return enabled
+    let cheapest = group[0]!
+    for (const model of group.slice(1)) {
+      if (creditMultiplierOf(model) < creditMultiplierOf(cheapest)) cheapest = model
+    }
+    return [cheapest]
+  })
 }
 
 /** The app version inside `PRODUCT_UA`, for headers that need it alone. */
@@ -772,6 +787,29 @@ function envelopeError(status: number, envelope: Envelope): Error {
  * resolves to nothing usable — a caller that wants fail-soft behavior catches
  * it and degrades to the next read, never to an empty region.
  */
+/**
+ * Parse one raw model row into `WorkBuddyUpstreamModel`, or `undefined` when
+ * disabled / missing a positive context or output limit.
+ */
+export function parseUpstreamModel(value: unknown): WorkBuddyUpstreamModel | undefined {
+  if (typeof value !== 'object' || value === null) return undefined
+  const wrapped = value as Record<string, unknown>
+  const id = typeof wrapped['id'] === 'string' ? wrapped['id'] : ''
+  if (id === '' || wrapped['disabled'] === true) return undefined
+  const input = typeof wrapped['maxInputTokens'] === 'number' ? wrapped['maxInputTokens'] : 0
+  const output = typeof wrapped['maxOutputTokens'] === 'number' ? wrapped['maxOutputTokens'] : 0
+  if (input <= 0 || output <= 0) return undefined
+  return {
+    id,
+    name: typeof wrapped['name'] === 'string' && wrapped['name'] !== '' ? wrapped['name'] : id,
+    contextWindow: input,
+    maxTokens: output,
+    supportsImages: wrapped['supportsImages'] === true && wrapped['disabledMultimodal'] !== true,
+    ...resolveUpstreamReasoning(wrapped),
+    ...resolveUpstreamBilling(wrapped),
+  }
+}
+
 export function parseCatalogDocument(data: Record<string, unknown>, strictCliRoster = false): readonly WorkBuddyUpstreamModel[] {
   const rawModels = Array.isArray(data['models']) ? data['models'] : []
   const agents = Array.isArray(data['agents']) ? data['agents'] : []
@@ -789,23 +827,9 @@ export function parseCatalogDocument(data: Record<string, unknown>, strictCliRos
     throw new Error('workbuddy model catalog lists no cli agent models')
   }
   const byId = new Map<string, WorkBuddyUpstreamModel>()
-  for (const model of rawModels) {
-    if (typeof model !== 'object' || model === null) continue
-    const wrapped = model as Record<string, unknown>
-    const id = typeof wrapped['id'] === 'string' ? wrapped['id'] : ''
-    if (id === '' || wrapped['disabled'] === true) continue
-    const input = typeof wrapped['maxInputTokens'] === 'number' ? wrapped['maxInputTokens'] : 0
-    const output = typeof wrapped['maxOutputTokens'] === 'number' ? wrapped['maxOutputTokens'] : 0
-    if (input <= 0 || output <= 0) continue
-    byId.set(id, {
-      id,
-      name: typeof wrapped['name'] === 'string' && wrapped['name'] !== '' ? wrapped['name'] : id,
-      contextWindow: input,
-      maxTokens: output,
-      supportsImages: wrapped['supportsImages'] === true && wrapped['disabledMultimodal'] !== true,
-      ...resolveUpstreamReasoning(wrapped),
-      ...resolveUpstreamBilling(wrapped),
-    })
+  for (const row of rawModels) {
+    const model = parseUpstreamModel(row)
+    if (model !== undefined) byId.set(model.id, model)
   }
   const models = cliIds
     .map(id => byId.get(id))
@@ -905,7 +929,11 @@ export class WorkBuddyUpstreamClient {
   }
 
   /** GET the personal model catalog and keep the `cli` agent's models only. */
-  async fetchModels(credential: WorkBuddyCredential): Promise<readonly WorkBuddyUpstreamModel[]> {
+  async fetchModels(
+    credential: WorkBuddyCredential,
+    options: { keepIds?: readonly string[] } = {},
+  ): Promise<readonly WorkBuddyUpstreamModel[]> {
+    const keepIds = options.keepIds ?? []
     if (regionOf(credential.domain) === 'global') {
       if (this.globalCatalogMode === 'legacy') {
         // Legacy rollback: two-channel merge of the CLI and app rosters.
@@ -967,10 +995,12 @@ export class WorkBuddyUpstreamClient {
       } catch {
         // Best-effort price overlay: keep desktop document credits.
       }
-      return dedupeByNameKeepingCheapest(priced.filter(model => !ROUTER_MODEL_IDS.has(model.id)))
+      return dedupeByNameKeepingCheapest(priced.filter(model => !ROUTER_MODEL_IDS.has(model.id)), keepIds)
     }
     // 国内区：先以 app 身份读 /v3/config（官方客户端自己消费的文档，名册最全），
     // 逐步降级到 /v2、再降级到 /console——最后一级是本插件一直实测在跑的旧形状。
+    // 每条成功路径都 best-effort 合并企业自定义模型（dsh #578）：`custom:*` 只由
+    // 企业作用域 `/console/enterprises/<enterpriseId>/config/models` 发布。
     const attempts: readonly Array<() => Promise<readonly WorkBuddyUpstreamModel[]>> = [
       () => this.readCatalog(credential, CATALOG_CONFIG_PATH, PRODUCT_UA, 'cn'),
       () => this.readCatalog(credential, LEGACY_V2_MODELS_PATH, PRODUCT_UA, 'cn'),
@@ -979,12 +1009,64 @@ export class WorkBuddyUpstreamClient {
     let lastError: unknown = new Error('workbuddy model catalog unavailable')
     for (const attempt of attempts) {
       try {
-        return await attempt()
+        const roster = await attempt()
+        return await this.withEnterpriseCustomModels(credential, roster)
       } catch (error: unknown) {
         lastError = error
       }
     }
     throw lastError
+  }
+
+  /**
+   * Merge enterprise-scoped custom models into a CN roster by id (dsh #578).
+   * Best-effort: missing enterpriseId, non-2xx, non-zero envelope or malformed
+   * payload all resolve to the unmodified roster.
+   */
+  private async withEnterpriseCustomModels(
+    credential: WorkBuddyCredential,
+    roster: readonly WorkBuddyUpstreamModel[],
+  ): Promise<readonly WorkBuddyUpstreamModel[]> {
+    const enterpriseId = typeof credential.enterpriseId === 'string' ? credential.enterpriseId : ''
+    if (enterpriseId === '') return roster
+    try {
+      const origin = originReferer(credential)
+      const response = await fetch(
+        `${billingBase(credential)}/console/enterprises/${encodeURIComponent(enterpriseId)}/config/models`,
+        {
+          headers: {
+            'Authorization': `Bearer ${credential.accessToken}`,
+            'Accept': 'application/json, text/plain, */*',
+            'Origin': origin,
+            'Referer': `${origin}/`,
+            'User-Agent': PRODUCT_UA,
+            'X-Requested-With': 'XMLHttpRequest',
+            ...catalogIdentityHeaders(credential),
+          },
+          signal: AbortSignal.timeout(JSON_TIMEOUT_MS),
+        },
+      )
+      if (!response.ok) return roster
+      const envelope = await readEnvelope(response)
+      if (envelope.code !== 0) return roster
+      const payload = envelope.data
+      const entries = Array.isArray(payload)
+        ? payload
+        : typeof payload === 'object' && payload !== null && Array.isArray((payload as Record<string, unknown>)['models'])
+          ? (payload as Record<string, unknown>)['models'] as unknown[]
+          : []
+      const merged = [...roster]
+      const known = new Set(roster.map(model => model.id))
+      for (const entry of entries) {
+        const model = parseUpstreamModel(entry)
+        if (model === undefined || known.has(model.id)) continue
+        known.add(model.id)
+        merged.push(model)
+      }
+      return merged
+    } catch {
+      return roster
+    }
   }
 
   /**

@@ -350,3 +350,84 @@ test('6004 guard: account-level reset rotates to another account; model-wide pau
   assert.equal(body.error.code, 'soft_rate')
   assert.deepEqual(calls, ['uid-b'])
 })
+
+const reasoningOnlyChunks = [
+  { id: 'chat-r', model: 'sample', choices: [{ index: 0, delta: { reasoning_content: 'thinking...' }, finish_reason: null }] },
+  { id: 'chat-r', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] },
+]
+
+test('reasoning-only stop is resent once inside the bridge and returned 502 if still empty (dsh #574)', async t => {
+  let calls = 0
+  const { url } = await fixture(t, async () => {
+    calls += 1
+    return { ok: true, response: calls === 1 ? sse(reasoningOnlyChunks) : sse(textChunks) }
+  })
+  const res = await fetch(`${url}/cn/v1/responses`, { method: 'POST', headers, body: JSON.stringify({ model: 'sample', input: 'hi' }) })
+  assert.equal(res.status, 200)
+  assert.equal(outputText(await res.json()), '浣犲ソ')
+  assert.equal(calls, 2, 'bridge must resend once before reporting empty response')
+
+  calls = 0
+  const persistent = await fixture(t, async () => {
+    calls += 1
+    return { ok: true, response: sse(reasoningOnlyChunks) }
+  })
+  const failed = await fetch(`${persistent.url}/cn/v1/responses`, { method: 'POST', headers, body: JSON.stringify({ model: 'sample', input: 'hi' }) })
+  assert.equal(failed.status, 502)
+  assert.equal((await failed.json()).error.code, 'empty_response')
+  assert.equal(calls, 2)
+})
+
+test('reasoning-only stop in a stream emits response.failed instead of a false completed (dsh #574)', async t => {
+  const { url } = await fixture(t, async () => ({ ok: true, response: sse(reasoningOnlyChunks) }))
+  const res = await fetch(`${url}/cn/v1/responses`, { method: 'POST', headers, body: JSON.stringify({ model: 'sample', input: 'hi', stream: true }) })
+  assert.equal(res.status, 200)
+  const text = await res.text()
+  assert.match(text, /event: response\.failed/)
+  assert.doesNotMatch(text, /event: response\.completed/)
+})
+
+test('reasoning followed by tool call or length cutoff is NOT treated as empty stop', async t => {
+  const toolChunks = [
+    { choices: [{ index: 0, delta: { reasoning_content: 'plan', tool_calls: [{ index: 0, id: 'c1', type: 'function', function: { name: 'fn', arguments: '{}' } }] }, finish_reason: null }] },
+    { choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] },
+  ]
+  const { url } = await fixture(t, async () => ({ ok: true, response: sse(toolChunks) }))
+  const res = await fetch(`${url}/cn/v1/responses`, { method: 'POST', headers, body: JSON.stringify({ model: 'sample', input: 'hi' }) })
+  assert.equal(res.status, 200)
+  const body = await res.json()
+  assert.equal(body.output.some((i: any) => i.type === 'function_call'), true)
+})
+
+test('/models forwards ZCode personalModelIds (resolving aliases) as keepIds', async t => {
+  const { mkdtemp, writeFile } = await import('node:fs/promises')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const dir = await mkdtemp(join(tmpdir(), 'wb-keepids-'))
+  const configPath = join(dir, 'provider_config.json')
+  await writeFile(configPath, JSON.stringify({
+    config: {
+      providerConfigRules: {
+        providerRules: [{
+          providerId: 'workbuddy-global',
+          config: { personalModelIds: ['Same · x0.00', 'Same · x0.03'] },
+        }],
+      },
+    },
+  }))
+  const received: any[] = []
+  const catalog = [
+    { ...model, id: 'free', name: 'Same', billing: { credits: 'x0.00', free: true } },
+    { ...model, id: 'paid', name: 'Same', billing: { credits: 'x0.03', free: false } },
+  ]
+  const bridge = createBridge({ port: 0, token, stores, providerConfigPath: configPath, client: {
+    async fetchModels(_c: any, opts: any) { received.push(opts); return catalog },
+    async fetchCredits() { return { total: 0, accounts: [] } },
+    async chatStream() { return { ok: true, response: sse(textChunks) } },
+  } })
+  const url = await bridge.listen()
+  t.after(() => bridge.close())
+  const res = await fetch(`${url}/global/v1/models`, { headers })
+  assert.equal(res.status, 200)
+  assert.deepEqual(received, [{ keepIds: ['Same · x0.00', 'Same · x0.03'] }])
+})

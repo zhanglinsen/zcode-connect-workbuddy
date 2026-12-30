@@ -1,12 +1,12 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { WorkBuddyUpstreamClient, classifyUpstreamError, mergeModelRosters, parseCatalogDocument } from '../src/upstream.ts'
+import { WorkBuddyUpstreamClient, classifyUpstreamError, mergeModelRosters, parseCatalogDocument, dedupeByNameKeepingCheapest } from '../src/upstream.ts'
 
-const credential = (domain: string) => ({
+const credential = (domain: string, enterprise = false) => ({
   domain,
   accessToken: 'fixture',
   uid: 'u-1',
-  enterpriseId: 'e-9',
+  ...(enterprise ? { enterpriseId: 'e-9' } : {}),
   expiresAtMs: 1,
   refreshToken: '',
   source: 'desktop' as const,
@@ -54,8 +54,11 @@ test('CN model discovery reads /v3/config as the app and keeps the verified /con
   const { calls, restore } = interceptFetch(({ url }) => Response.json(catalogBody(['test'])))
   try {
     const client = new WorkBuddyUpstreamClient()
-    const models = await client.fetchModels(credential('www.codebuddy.cn'))
-    assert.deepEqual(calls.map(call => call.url), ['https://copilot.tencent.com/v3/config'])
+    const models = await client.fetchModels(credential('www.codebuddy.cn', true))
+    assert.deepEqual(calls.map(call => call.url), [
+      'https://copilot.tencent.com/v3/config',
+      'https://www.codebuddy.cn/console/enterprises/e-9/config/models',
+    ])
     // app 渠道身份 + 账号身份头一起走
     assert.equal(headerOf(calls[0].init, 'User-Agent'), 'WorkBuddy/5.8.3 WorkBuddy/5.8.3 CLI/2.161.0')
     assert.equal(headerOf(calls[0].init, 'X-User-Id'), 'u-1')
@@ -336,7 +339,7 @@ test('enterprise accounts read the enterprise credit endpoint', async () => {
   const { calls, restore } = interceptFetch(() => Response.json({ code: 0, data: { credit: 30, limitNum: 200, cycleResetTime: '2026-12-01 00:00:00' } }))
   try {
     const client = new WorkBuddyUpstreamClient()
-    const credits = await client.fetchCredits(credential('www.codebuddy.cn'))
+    const credits = await client.fetchCredits(credential('www.codebuddy.cn', true))
     assert.equal(calls[0].url, 'https://www.codebuddy.cn/billing/meter/get-enterprise-user-usage')
     assert.equal(credits.total, 170)
     assert.equal(credits.accounts[0]?.monthly, true)
@@ -386,5 +389,103 @@ test('global desktop catalog mode selects 5.13.4 UA, dedupes by name and overlay
     assert.deepEqual(models.map(m => m.id), ['hy4.1-flash', 'deepseek-v4.1-flash'])
     assert.equal(models[0]?.billing?.credits, 'x0.00')
     assert.equal(models[1]?.billing?.credits, 'x0.00')
+  } finally { restore() }
+})
+
+test('CN enterprise custom models merge best-effort by id and never break the main roster', async () => {
+  const entPayload = {
+    code: 0,
+    data: {
+      models: [
+        { id: 'custom:proj-x', name: 'Proj X', credits: 'x1.00', maxInputTokens: 200000, maxOutputTokens: 32000, supportsImages: true },
+        { id: 'dup-id', name: 'Personal Row', maxInputTokens: 200000, maxOutputTokens: 32000 },
+        { id: 'disabled-row', disabled: true, maxInputTokens: 200000, maxOutputTokens: 32000 },
+      ],
+    },
+  }
+  // 1) normal merge + dedupe by id
+  const first = interceptFetch(({ url }) => {
+    if (url.includes('/console/enterprises/e-9/config/models')) return Response.json(entPayload)
+    const body = catalogBody(['dup-id'])
+    ;(body.data.models[0] as any).name = 'Catalog Row'
+    return Response.json(body)
+  })
+  try {
+    const models = await new WorkBuddyUpstreamClient().fetchModels(credential('www.codebuddy.cn', true))
+    assert.deepEqual(models.map(m => m.id), ['dup-id', 'custom:proj-x'])
+    assert.equal(models[0]?.name, 'Catalog Row')
+    assert.equal(models[1]?.supportsImages, true)
+    assert.equal(headerOf(first.calls[1].init, 'X-Enterprise-Id'), 'e-9')
+  } finally { first.restore() }
+
+  // 2) failure / non-zero envelope on enterprise endpoint leaves main roster intact
+  for (const failure of [() => new Response('err', { status: 500 }), () => Response.json({ code: 1234, msg: 'no' }), () => { throw new Error('net down') }]) {
+    const s = interceptFetch(({ url }) => {
+      if (url.includes('/console/enterprises/e-9/config/models')) return failure()
+      return Response.json(catalogBody(['base']))
+    })
+    try {
+      const models = await new WorkBuddyUpstreamClient().fetchModels(credential('www.codebuddy.cn', true))
+      assert.deepEqual(models.map(m => m.id), ['base'])
+    } finally { s.restore() }
+  }
+
+  // 3) global never calls the enterprise console endpoint
+  const g = interceptFetch(() => Response.json({
+    code: 0,
+    data: {
+      models: [{ id: 'g1', name: 'G1', maxInputTokens: 100, maxOutputTokens: 10 }],
+      agents: [{ name: 'cli', models: ['g1'] }],
+    },
+  }))
+  try {
+    await new WorkBuddyUpstreamClient().fetchModels(credential('www.workbuddy.ai', true))
+    assert.ok(g.calls.every(call => !call.url.includes('/config/models') || call.url.endsWith('/v3/config')))
+    assert.ok(g.calls.every(call => !call.url.includes('/console/enterprises/e-9/')))
+  } finally { g.restore() }
+})
+
+test('CN enterprise custom models still merge when /v3/config falls back to legacy', async () => {
+  const { restore } = interceptFetch(({ url }) => {
+    if (url.includes('/console/enterprises/e-9/config/models')) {
+      return Response.json({ code: 0, data: [{ id: 'custom:fallback', name: 'Custom F', maxInputTokens: 100, maxOutputTokens: 10 }] })
+    }
+    if (String(url).endsWith('/v3/config')) return Response.json({ code: 403, msg: 'forbidden' })
+    return Response.json(catalogBody(['legacy']))
+  })
+  try {
+    const models = await new WorkBuddyUpstreamClient().fetchModels(credential('www.codebuddy.cn', true))
+    assert.deepEqual(models.map(m => m.id), ['legacy', 'custom:fallback'])
+  } finally { restore() }
+})
+
+test('dedupeByNameKeepingCheapest keeps all explicitly enabled variants and folds the rest (dsh #564)', () => {
+  const rows = [
+    { id: 'free', name: 'Same', billing: { credits: 'x0.00' } },
+    { id: 'paid', name: 'Same', billing: { credits: 'x0.03' } },
+    { id: 'other-a', name: 'Other', billing: { credits: 'x0.10' } },
+    { id: 'other-b', name: 'Other', billing: { credits: 'x0.50' } },
+  ] as any
+  assert.deepEqual(dedupeByNameKeepingCheapest(rows).map((m: any) => m.id), ['free', 'other-a'])
+  assert.deepEqual(dedupeByNameKeepingCheapest(rows, ['paid']).map((m: any) => m.id), ['paid', 'other-a'])
+  assert.deepEqual(dedupeByNameKeepingCheapest(rows, ['paid', 'free']).map((m: any) => m.id), ['free', 'paid', 'other-a'])
+})
+
+test('global catalog passes keepIds to dedupeByNameKeepingCheapest so paid twin survives', async () => {
+  const desktop = {
+    code: 0,
+    data: {
+      models: [
+        { id: 'hy4.1-flash', name: 'Hy4.1 flash', credits: 'x0.00', maxInputTokens: 960000, maxOutputTokens: 64000 },
+        { id: 'hy4.1-flash-paid', name: 'Hy4.1 flash', credits: 'x0.03', maxInputTokens: 960000, maxOutputTokens: 64000 },
+      ],
+      agents: [{ name: 'cli', models: ['hy4.1-flash', 'hy4.1-flash-paid'] }],
+    },
+  }
+  const { restore } = interceptFetch(() => Response.json(desktop))
+  try {
+    const client = new WorkBuddyUpstreamClient()
+    const models = await client.fetchModels(credential('www.workbuddy.ai'), { keepIds: ['hy4.1-flash-paid'] })
+    assert.deepEqual(models.map(m => m.id), ['hy4.1-flash-paid'])
   } finally { restore() }
 })

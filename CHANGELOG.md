@@ -2,6 +2,34 @@
 
 按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 组织，版本号遵循 [SemVer](https://semver.org/lang/zh-CN/)。
 
+## [2.20.0] - 2026-12-30
+
+**同步 dsh 5.43.11 协议层变更（基线 60d0df3 → 23ffc83）**：评估上游 20 个新提交后，
+移植 3 项与本桥协议层相关的能力；其余为 DSH 宿主 UI / 猫猫旅行 / 文生图接口，不适用。
+
+### Added
+
+- CN 企业自定义模型目录合并（对齐 dsh #578）：企业账号 `custom:*` 只由
+  `/console/enterprises/<enterpriseId>/config/models` 发布。CN 目录所有成功路径
+  （含 `/v3/config` → `/v2` → `/console` 回退）best-effort 合并并按 id 去重；
+  无 enterpriseId、非 2xx、非 0 code、异常均静默忽略，不影响主目录；Global 不调用。
+- Global 同名模型变体保留（对齐 dsh #564，`dedupeByNameKeepingCheapest` 增加 `keepIds`）：
+  `fetchModels` 支持传入 `keepIds`，桥 `/models` 读取 ZCode 已注册 `personalModelIds`
+  （按 `model-aliases.json` 还原真实 id）传给目录去重——用户已显式保留多个同名变体时全部保留，
+  避免免费变体把 paid 变体挤掉、免费额度耗尽后丢续费通道；未显式启用多个时仍按桌面默认保留最低倍率。
+
+### Fixed
+
+- reasoning-only 空回复不再当作正常完成（对齐 dsh #574）：上游只回 `reasoning_content`
+  就以 `finish_reason=stop` 结束时，非流式在桥内先重发一次，仍空则返回 `502 empty_response`
+  交给客户端重试；流式改为发送 `response.failed` 而不是 `response.completed` 空消息。
+  有非空白正文或工具调用的响应、以及 `length` 截断均不受影响。
+
+### Notes
+
+- dsh 国内生图迁移 miora 任务接口（#579 / `7305e76`、`7ddc17e`）不适用：本桥输出模态仅 `text`
+  （`output_modalities: ["text"]`），没有文生图工具面，不引入 miora 任务链。
+
 ## [2.19.0] - 2026-12-28
 
 **修复 6004 账号级冷却误拦整模型**：请求前的预检把「当前账号的 resetAt」当成整模型暂停

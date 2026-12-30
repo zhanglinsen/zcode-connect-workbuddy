@@ -1,7 +1,7 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { timingSafeEqual } from 'node:crypto'
 import { once } from 'node:events'
-import { mkdir, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { hostIsLoopback, originIsLoopback } from './loopback.ts'
 import { prepareChatBody, normalizeCredits, WorkBuddyUpstreamClient, type WorkBuddyUpstreamModel, type WorkBuddyRegion } from './upstream.ts'
@@ -10,8 +10,9 @@ import { checkCooldown, clearModelCooldown, recordRateLimit } from './cooldown.t
 import { CompletionAccumulator, readSse } from './sse.ts'
 import { packageVersion } from './version.ts'
 import { shapeChatBody, shapeOptionsFromEnv, type ShapeOptions } from './shape.ts'
-import { responsesToChat, chatToResponsesObject, ResponsesStreamEncoder, type FrameWriter } from './responses.ts'
+import { responsesToChat, chatToResponsesObject, isReasoningOnlyStop, ResponsesStreamEncoder, type FrameWriter } from './responses.ts'
 import { readModelAliasMap, resolveModelAlias } from './model-aliases.ts'
+import { defaultProviderConfigPath } from './zcode.ts'
 
 export type Region = WorkBuddyRegion
 export interface RegionStore {
@@ -32,6 +33,8 @@ export interface BridgeOptions {
   timeoutMs?: number
   /** Bridge home; when set, a rejected request body is kept here for offline triage. */
   stateDir?: string
+  /** ZCode provider_config.json override for tests (default: defaultProviderConfigPath()). */
+  providerConfigPath?: string
   /** 请求体整形参数；默认读 WORKBUDDY_SHAPE_* 环境变量。 */
   shape?: ShapeOptions
 }
@@ -168,17 +171,44 @@ export function createBridge(options: BridgeOptions) {
   const client = options.client ?? new WorkBuddyUpstreamClient()
   const shapeOptions = options.shape ?? shapeOptionsFromEnv()
   const shapeStats = { requests: 0, images: 0, duplicated: 0, shaped: 0, dropped: 0, bytesIn: 0, bytesOut: 0 }
-  const cache = new Map<Region, { identity: string; at: number; models: readonly WorkBuddyUpstreamModel[] }>()
+  const modelsCache = new Map<Region, { identity: string; at: number; models: readonly WorkBuddyUpstreamModel[] }>()
   const loads = new Map<string, Promise<readonly WorkBuddyUpstreamModel[]>>()
-  async function models(region: Region, credential: any) {
+  const providerConfigPath = options.providerConfigPath ?? defaultProviderConfigPath()
+
+  /**
+   * Models the user explicitly registered in ZCode (`personalModelIds`, with
+   * aliases mapped back to real ids) become `keepIds` so same-name free/paid
+   * variants are not silently collapsed into one (dsh #564). Best-effort:
+   * missing/unreadable config yields [] and keeps the desktop cheapest default.
+   */
+  async function keepIdsFor(region: Region, enabledIds?: readonly string[]): Promise<string[]> {
+    if (enabledIds !== undefined) return [...enabledIds]
+    try {
+      const raw = JSON.parse(await readFile(providerConfigPath, 'utf8'))
+      const rules = raw?.config?.providerConfigRules?.providerRules
+      if (!Array.isArray(rules)) return []
+      const aliases = options.stateDir === undefined ? {} : await readModelAliasMap(options.stateDir, region).catch(() => ({}))
+      for (const rule of rules) {
+        if (!rule || rule.providerId !== `workbuddy-${region}`) continue
+        const ids = rule.config.personalModelIds
+        if (Array.isArray(ids)) return ids.filter((id: unknown): id is string => typeof id === 'string').map(id => resolveModelAlias(aliases, id))
+      }
+      return []
+    } catch {
+      return []
+    }
+  }
+
+  async function models(region: Region, credential: any, enabledIds?: readonly string[]) {
     const identity = `${credential.domain}:${credential.uid}:${credential.enterpriseId ?? ''}`
-    const cached = cache.get(region)
-    if (cached?.identity === identity && Date.now() - cached.at < 5 * 60_000) return cached.models
-    const key = `${region}:${identity}`
+    const cached = modelsCache.get(region)
+    if (enabledIds === undefined && cached?.identity === identity && Date.now() - cached.at < 5 * 60_000) return cached.models
+    const keepIds = await keepIdsFor(region, enabledIds)
+    const key = `${region}:${identity}:${[...keepIds].sort().join(',')}`
     let pending = loads.get(key)
     if (!pending) {
-      pending = client.fetchModels(credential).then(found => {
-        cache.set(region, { identity, at: Date.now(), models: found })
+      pending = client.fetchModels(credential, { keepIds }).then(found => {
+        modelsCache.set(region, { identity, at: Date.now(), models: found })
         return found
       }).finally(() => loads.delete(key))
       loads.set(key, pending)
@@ -351,67 +381,117 @@ export function createBridge(options: BridgeOptions) {
           if (controller.signal.aborted) return
         }
       }
-      result = await client.chatStream(credential, prepared, controller.signal)
-      // The upstream sometimes answers 11128 ("Request blocked. Please send it
-      // again") for a request it would accept a moment later: that block is an
-      // advisory anti-abuse pause, not a defect in this body. Resending is the
-      // remedy the upstream itself prints, so do it here instead of failing the
-      // client's whole turn over it. Anything else is not retried.
-      for (let resend = 0; !result.ok && resend < RESEND_ATTEMPTS && isAdvisoryBlock(result); resend++) {
-        await new Promise(resolve => setTimeout(resolve, RESEND_DELAY_MS * (resend + 1)))
-        if (controller.signal.aborted) break
-        result = await client.chatStream(credential, prepared, controller.signal)
-      }
-      // 账号级失败（429/402/401/502）换下一个池内账号重试；400 一类不换。
-      // 换号只发生在流开始之前——一旦上游开始回 SSE，这轮对话就钉在这个账号上。
-      // 确认 6004 时先按账号×模型记录上游 resetAt 冷却，避免把请求重放到其他
-      // 账号上放大限流；其他可换号错误按 2 秒间隔逐个尝试（对齐 dsh 批次节奏）。
-      for (let failover = 0; !result.ok && failover < FAILOVER_ATTEMPTS; failover++) {
-        if (!SWITCHABLE_KINDS.has(result.kind) || controller.signal.aborted) break
-        if (isConfirmed6004(result)) {
-          if (options.stateDir !== undefined) {
-            await recordRateLimit({
-              stateDir: options.stateDir, region, model: realModelId,
-              account: accountIdOf(credential),
-              resetAtMs: parseUpstreamResetAt(String(result.message ?? '')),
-            })
-          }
-          break
+      const openUpstream = async (): Promise<Extract<Awaited<ReturnType<typeof client.chatStream>>, { ok: true }> | undefined> => {
+        let current: any = await client.chatStream(credential, prepared, controller.signal)
+        // The upstream sometimes answers 11128 ("Request blocked. Please send it
+        // again") for a request it would accept a moment later: resend as instructed.
+        for (let resend = 0; !current.ok && resend < RESEND_ATTEMPTS && isAdvisoryBlock(current); resend++) {
+          await new Promise(resolve => setTimeout(resolve, RESEND_DELAY_MS * (resend + 1)))
+          if (controller.signal.aborted) break
+          current = await client.chatStream(credential, prepared, controller.signal)
         }
-        const next = await options.stores[region].rotate?.(credential, result.kind, realModelId)
-        if (next === undefined || next === credential) break
-        if (failover > 0) await new Promise(resolve => setTimeout(resolve, FAILOVER_SPACING_MS))
-        if (controller.signal.aborted) break
-        credential = next
-        result = await client.chatStream(credential, prepared, controller.signal)
-      }
-      if (result.ok && options.stateDir !== undefined) {
-        await clearModelCooldown({ stateDir: options.stateDir, region, model: realModelId })
-      }
-      if (!result.ok) {
-        // The client keeps the vendor-neutral message (tests pin that no
-        // upstream body leaks into an HTTP error). The operator-side detail
-        // goes to this process's stderr, which the supervising task log keeps:
-        // without it every 4xx looks identical and is unactionable.
-        const detail = String(result.message ?? '').replace(/\s+/gu, ' ').trim().slice(0, 300)
-        console.error(`workbuddy-connect: upstream rejected ${region}/${realModelId} (${result.kind}, HTTP ${result.status}): ${detail}`)
+        // 账号级失败（429/402/401/502）换下一个池内账号重试；确认 6004 记冷却并停止换号。
+        for (let failover = 0; !current.ok && failover < FAILOVER_ATTEMPTS; failover++) {
+          if (!SWITCHABLE_KINDS.has(current.kind) || controller.signal.aborted) break
+          if (isConfirmed6004(current)) {
+            if (options.stateDir !== undefined) {
+              await recordRateLimit({
+                stateDir: options.stateDir, region, model: realModelId,
+                account: accountIdOf(credential),
+                resetAtMs: parseUpstreamResetAt(String(current.message ?? '')),
+              })
+            }
+            break
+          }
+          const next = await options.stores[region].rotate?.(credential, current.kind, realModelId)
+          if (next === undefined || next === credential) break
+          if (failover > 0) await new Promise(resolve => setTimeout(resolve, FAILOVER_SPACING_MS))
+          if (controller.signal.aborted) break
+          credential = next
+          current = await client.chatStream(credential, prepared, controller.signal)
+        }
+        if (current.ok) {
+          result = current
+          if (options.stateDir !== undefined) {
+            await clearModelCooldown({ stateDir: options.stateDir, region, model: realModelId })
+          }
+          return current
+        }
+        result = current
+        // The client keeps the vendor-neutral message; operator detail goes to stderr.
+        const detail = String(current.message ?? '').replace(/\s+/gu, ' ').trim().slice(0, 300)
+        console.error(`workbuddy-connect: upstream rejected ${region}/${realModelId} (${current.kind}, HTTP ${current.status}): ${detail}`)
         await captureRejectedRequest(options.stateDir, {
           at: new Date().toISOString(), region, model: realModelId,
-          kind: result.kind, status: result.status, upstream: detail, chat,
+          kind: current.kind, status: current.status, upstream: detail, chat,
         })
-        fail(
-          res,
-          errorStatus[result.kind],
-          result.kind,
-          `WorkBuddy ${region} rejected the request (${result.kind}, HTTP ${result.status})`,
-          result.kind === 'soft_rate' ? softRateHeaders(String(result.message ?? '')) : {},
-        ); return
+        return undefined
       }
-      if (!result.response.body || !result.response.headers.get('content-type')?.includes('text/event-stream')) {
-        await result.response.body?.cancel()
-        fail(res, 502, 'upstream_protocol', 'WorkBuddy returned an unexpected response format'); return
+      const drainUpstream = async (body: ReadableStream<Uint8Array>, onChunk?: (chunk: any) => Promise<void>) => {
+        const accumulator = new CompletionAccumulator()
+        let sawDone = false
+        let finished = false
+        for await (const payload of readSse(body, controller.signal)) {
+          if (payload === '[DONE]') { sawDone = true; break }
+          let chunk: any
+          try { chunk = JSON.parse(payload) } catch { throw new Error('Malformed upstream stream') }
+          if (chunk.error) throw new Error('Upstream stream reported an error')
+          if (chunk.choices?.some((choice: any) => choice.finish_reason)) finished = true
+          accumulator.add(chunk)
+          if (onChunk !== undefined) await onChunk(chunk)
+        }
+        if (!sawDone || !finished) throw new Error('Upstream stream ended before completion')
+        return accumulator.result()
       }
-      if (stream) {
+
+      let completion: any
+      if (!stream) {
+        // Non-streaming: buffer upstream first so a reasoning-only `stop` (dsh #574)
+        // can be resent once inside the bridge and still reported as an HTTP error
+        // (retryable) instead of a 200 empty turn.
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const opened = await openUpstream()
+          if (opened === undefined) {
+            const r = result as Exclude<Awaited<ReturnType<typeof client.chatStream>>, { ok: true }>
+            fail(
+              res,
+              errorStatus[r.kind],
+              r.kind,
+              `WorkBuddy ${region} rejected the request (${r.kind}, HTTP ${r.status})`,
+              r.kind === 'soft_rate' ? softRateHeaders(String(r.message ?? '')) : {},
+            )
+            return
+          }
+          if (!opened.response.body || !opened.response.headers.get('content-type')?.includes('text/event-stream')) {
+            await opened.response.body?.cancel()
+            fail(res, 502, 'upstream_protocol', 'WorkBuddy returned an unexpected response format'); return
+          }
+          completion = await drainUpstream(opened.response.body)
+          if (!isReasoningOnlyStop(completion)) break
+          console.error(`workbuddy-connect: reasoning-only stop for ${region}/${realModelId} (attempt ${attempt + 1}); ${attempt === 0 ? 'resending once' : 'reporting empty response'}`)
+        }
+        if (isReasoningOnlyStop(completion)) {
+          fail(res, 502, 'empty_response', `WorkBuddy ${region} returned an empty response (reasoning only); retry the request`)
+          return
+        }
+        json(res, 200, chatToResponsesObject(completion, model.id))
+      } else {
+        const opened = await openUpstream()
+        if (opened === undefined) {
+          const r = result as Exclude<Awaited<ReturnType<typeof client.chatStream>>, { ok: true }>
+          fail(
+            res,
+            errorStatus[r.kind],
+            r.kind,
+            `WorkBuddy ${region} rejected the request (${r.kind}, HTTP ${r.status})`,
+            r.kind === 'soft_rate' ? softRateHeaders(String(r.message ?? '')) : {},
+          )
+          return
+        }
+        if (!opened.response.body || !opened.response.headers.get('content-type')?.includes('text/event-stream')) {
+          await opened.response.body?.cancel()
+          fail(res, 502, 'upstream_protocol', 'WorkBuddy returned an unexpected response format'); return
+        }
         res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', 'X-Accel-Buffering': 'no' })
         res.flushHeaders()
         const sink: FrameWriter = async frame => {
@@ -419,25 +499,14 @@ export function createBridge(options: BridgeOptions) {
         }
         encoder = new ResponsesStreamEncoder(sink, model.id)
         await encoder.start()
-      }
-      const accumulator = new CompletionAccumulator()
-      let sawDone = false
-      let finished = false
-      for await (const payload of readSse(result.response.body, controller.signal)) {
-        if (payload === '[DONE]') { sawDone = true; break }
-        let chunk: any
-        try { chunk = JSON.parse(payload) } catch { throw new Error('Malformed upstream stream') }
-        if (chunk.error) throw new Error('Upstream stream reported an error')
-        if (chunk.choices?.some((choice: any) => choice.finish_reason)) finished = true
-        accumulator.add(chunk)
-        if (encoder !== undefined) await encoder.push(chunk)
-      }
-      if (!sawDone || !finished) throw new Error('Upstream stream ended before completion')
-      if (stream) {
-        await encoder!.finish()
+        completion = await drainUpstream(opened.response.body, chunk => encoder!.push(chunk))
+        if (isReasoningOnlyStop(completion)) {
+          console.error(`workbuddy-connect: reasoning-only stop in stream for ${region}/${realModelId}; reporting failed stream`)
+          await encoder.fail('WorkBuddy returned an empty response (reasoning only); retry the request')
+        } else {
+          await encoder.finish()
+        }
         res.end()
-      } else {
-        json(res, 200, chatToResponsesObject(accumulator.result(), model.id))
       }
     } catch (error: any) {
       if (res.destroyed) return
