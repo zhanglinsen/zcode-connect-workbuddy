@@ -535,3 +535,16 @@ test('without a stateDir the real model ids are registered (backward compatible)
   // No alias table to resolve labels, so keep the real id.
   assert.deepEqual(written.config.providerConfigRules.providerRules[1].config.personalModelIds, ['hy3'])
 })
+
+test('install puts remaining credits from /credits into the provider display name', async t => {
+  const f = await fixture()
+  t.after(f.cleanup)
+  const { mkdir: mk } = await import('node:fs/promises')
+  await mk(join(f.path, '..', 'bridge-state'), { recursive: true })
+  await withFetch(url => url.endsWith('/credits')
+    ? Response.json({ total: 640.25, accounts: [] })
+    : catalog([freeRow]), () => installZCode({ bridgeUrl, token, regions: ['cn'], configPath: f.path }))
+  const saved = JSON.parse(await readFile(f.path, 'utf8'))
+  const rule = saved.config.providerConfigRules.providerRules.find((r: any) => r.providerId === 'workbuddy-cn')
+  assert.equal(rule.providerName, 'WorkBuddy CN · 积分 640.25')
+})

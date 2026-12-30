@@ -82,6 +82,7 @@ export function usage(program = programName()): string {
     '  remove-opencode       undo install-opencode, keeping unrelated providers',
     '  smoke                 one real call through the bridge (spends credits).',
     '                        Requires --region cn|global --model ID',
+    '  credits               show WorkBuddy credit balances, packages and today\'s spent',
     '  pool                  inspect the local account pool (read-only credits +',
     '                        check-in status). --claim also claims daily check-in',
     '  checkin              CN + Global daily check-in: status | claim | on | off',
@@ -328,6 +329,25 @@ export async function main(): Promise<void> {
       }
       return
     }
+  if (command === 'credits') {
+    const { readCreditUsage } = await import('./credit-usage.ts')
+    const client = new WorkBuddyUpstreamClient()
+    const choice = parseRegionChoice(args.values.region)
+    const regions = choice === 'auto' || choice === 'both' ? (['cn', 'global'] as const) : [choice]
+    const out: Record<string, unknown> = {}
+    for (const region of regions) {
+      const usage = await readCreditUsage(stateDir, region)
+      try {
+        const credential = await storesFor(stateDir)[region].resolve()
+        const balance = await client.fetchCredits(credential)
+        out[region] = { ...balance, usage }
+      } catch (error: any) {
+        out[region] = { error: String(error?.message ?? error), usage }
+      }
+    }
+    console.log(JSON.stringify(out, null, 2))
+    return
+  }
   // 设备指纹与每日签到开关（只读本机文件，不碰上游）。
   if (command === 'device' || command === 'checkin') {
     const action = args.positionals[1] ?? 'status'

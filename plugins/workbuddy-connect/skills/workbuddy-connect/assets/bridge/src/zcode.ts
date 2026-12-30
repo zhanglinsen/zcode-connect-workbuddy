@@ -399,6 +399,28 @@ function pointsAt(rule: JsonRecord, baseUrl: string): boolean {
   return isRecord(api) && api['baseUrl'] === baseUrl
 }
 
+/** Provider label including remaining credits so the ZCode picker shows balances directly. */
+export function providerDisplayNameWithCredits(region: ZCodeRegion, total: number | undefined): string {
+  const base = providerDisplayName(region)
+  if (total === undefined || !Number.isFinite(total)) return base
+  const rounded = Math.round(total * 100) / 100
+  return `${base} · 积分 ${rounded}`
+}
+
+async function fetchBridgeCreditsTotal(baseUrl: string, token: string): Promise<number | undefined> {
+  try {
+    const response = await fetch(`${baseUrl}/credits`, {
+      headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(30_000),
+    })
+    if (!response.ok) return undefined
+    const body = await response.json() as any
+    return typeof body?.total === 'number' && Number.isFinite(body.total) ? body.total : undefined
+  } catch {
+    return undefined
+  }
+}
+
 async function fetchBridgeModels(baseUrl: string, token: string, region: ZCodeRegion, freeOnly: boolean): Promise<{ models: BridgeModel[], free: number }> {
   let response: Response
   try {
@@ -444,8 +466,11 @@ export async function installZCode(options: ZCodeInstallOptions): Promise<ZCodeI
   const regions = regionsFor(options.regions)
   const configPath = options.configPath ?? defaultProviderConfigPath()
   const catalogs = new Map<ZCodeRegion, { models: BridgeModel[], free: number }>()
+  const creditsTotals = new Map<ZCodeRegion, number | undefined>()
   for (const region of regions) {
-    catalogs.set(region, await fetchBridgeModels(bridgeRegionBaseUrl(options.bridgeUrl, region), options.token, region, options.freeOnly === true))
+    const baseUrl = bridgeRegionBaseUrl(options.bridgeUrl, region)
+    catalogs.set(region, await fetchBridgeModels(baseUrl, options.token, region, options.freeOnly === true))
+    creditsTotals.set(region, await fetchBridgeCreditsTotal(baseUrl, options.token))
   }
 
   const before = await readConfig(configPath)
@@ -471,7 +496,7 @@ export async function installZCode(options: ZCodeInstallOptions): Promise<ZCodeI
     if (options.stateDir !== undefined) await writeModelAliasRegion(options.stateDir, region, aliases)
     const modelIds = catalog.models.map(model => aliases.get(model.id) ?? model.id)
     const providerId = providerIdFor(region)
-    const nextProvider = providerRule(providerId, region, baseUrl, options.token, modelIds)
+    const nextProvider = { ...providerRule(providerId, region, baseUrl, options.token, modelIds), providerName: providerDisplayNameWithCredits(region, creditsTotals.get(region)) }
     const ownedModelRules = catalog.models.map(model => modelRule(providerId, model, aliases.get(model.id) ?? model.id))
 
     const previousIndex = rules.findIndex(rule => isOwnProvider(rule, providerId))

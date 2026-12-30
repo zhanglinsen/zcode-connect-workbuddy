@@ -431,3 +431,31 @@ test('/models forwards ZCode personalModelIds (resolving aliases) as keepIds', a
   assert.equal(res.status, 200)
   assert.deepEqual(received, [{ keepIds: ['Same · x0.00', 'Same · x0.03'] }])
 })
+
+test('/credits returns balance plus usage summary, /status exposes creditUsage, and usage.credit is recorded', async t => {
+  const { mkdtemp } = await import('node:fs/promises')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const dir = await mkdtemp(join(tmpdir(), 'wb-credit-srv-'))
+  const bridge = createBridge({ port: 0, token, stateDir: dir, stores, client: {
+    async fetchModels() { return [model] },
+    async fetchCredits() { return { total: 88.5, accounts: [{ packageName: '月度包', remain: 88.5, size: 100, monthly: true }] } },
+    async chatStream() {
+      const chunks = [
+        { id: 'c', choices: [{ index: 0, delta: { content: 'ok' }, finish_reason: null }] },
+        { id: 'c', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2, credit: 0.33 } },
+      ]
+      return { ok: true, response: sse(chunks) }
+    },
+  } })
+  const url = await bridge.listen()
+  t.after(() => bridge.close())
+  await fetch(`${url}/cn/v1/responses`, { method: 'POST', headers, body: JSON.stringify({ model: 'sample', input: 'hi' }) }).then(r => r.json())
+  await fetch(`${url}/cn/v1/responses`, { method: 'POST', headers, body: JSON.stringify({ model: 'sample', input: 'hi', stream: true }) }).then(r => r.text())
+  const credits = await (await fetch(`${url}/cn/v1/credits`, { headers })).json()
+  assert.equal(credits.total, 88.5)
+  assert.equal(credits.creditUsage.todaySpent, 0.66)
+  assert.equal(credits.creditUsage.requests, 2)
+  const status = await (await fetch(`${url}/status`, { headers })).json()
+  assert.equal(status.regions.cn.creditUsage.todaySpent, 0.66)
+})

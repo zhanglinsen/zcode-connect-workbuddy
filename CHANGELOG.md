@@ -2,6 +2,25 @@
 
 按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 组织，版本号遵循 [SemVer](https://semver.org/lang/zh-CN/)。
 
+## [2.22.0] - 2026-12-30
+
+**WorkBuddy 积分可见（对齐 dsh 积分展示在 ZCode 边界内的能力）**
+
+ZCode 自定义供应商不支持 dsh 式界面插件/页脚自定义字段（已核实客户端仅渲染固定 token usage），
+因此提供三个不污染回复正文的积分查看入口：
+
+### Added
+
+- 供应商显示名携带剩余积分：`install` 时从桥 `/<region>/v1/credits` 拉当前账号总余额，把
+  `providerName` 写成 `WorkBuddy CN · 积分 <余额>` / `WorkBuddy Global · 积分 <余额>`（拉取失败回落默认名）。
+  每天 09:30 自动刷新重跑 `install` 时同步更新，模型选择器分组名即可见余额。
+- 本轮真实积分消耗记录：新增 `src/credit-usage.ts`，从上游 SSE `usage.credit` 提取真实扣费，
+  按 Asia/Shanghai 日历日累计写入 `<stateDir>/credits-usage-<region>.json`（`todaySpent` / `requests` / `last`）；
+  流式与非流式完成且非空响应时记录，跨日自动归零但保留最近一条记录。
+- 查询出口：`/credits` 返回包明细同时附带 `creditUsage`；`/status` 每个 region 附带 `creditUsage`；
+  新增 CLI 命令 `credits`（`node src/cli.ts credits --region cn|global|both --state-dir ...`）
+  输出当前账号积分包明细（名称/剩余/总量/月度/到期）与当日已耗积分汇总。
+
 ## [2.21.0] - 2026-12-30
 
 **同步 dsh 5.43.12 目录折叠与付费兜底（基线至 238312e）**

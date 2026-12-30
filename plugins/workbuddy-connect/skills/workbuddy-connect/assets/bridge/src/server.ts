@@ -13,6 +13,7 @@ import { shapeChatBody, shapeOptionsFromEnv, type ShapeOptions } from './shape.t
 import { responsesToChat, chatToResponsesObject, isReasoningOnlyStop, ResponsesStreamEncoder, type FrameWriter } from './responses.ts'
 import { readModelAliasMap, resolveModelAlias } from './model-aliases.ts'
 import { defaultProviderConfigPath } from './zcode.ts'
+import { extractCreditCharge, readCreditUsage, recordCreditCharge } from './credit-usage.ts'
 
 export type Region = WorkBuddyRegion
 export interface RegionStore {
@@ -257,7 +258,8 @@ export function createBridge(options: BridgeOptions) {
       if (req.method === 'GET' && path === '/status') {
         const regions = Object.fromEntries(await Promise.all((['cn', 'global'] as const).map(async region => {
           const status = await options.stores[region].status()
-          return [region, { state: status.state, domain: status.domain, expiresAtMs: status.expiresAtMs, ...(status.pool === undefined ? {} : { pool: status.pool }) }]
+          const creditUsage = options.stateDir === undefined ? undefined : await readCreditUsage(options.stateDir, region)
+          return [region, { state: status.state, domain: status.domain, expiresAtMs: status.expiresAtMs, ...(status.pool === undefined ? {} : { pool: status.pool }), ...(creditUsage === undefined ? {} : { creditUsage }) }]
         })))
         json(res, 200, {
           regions,
@@ -282,7 +284,9 @@ export function createBridge(options: BridgeOptions) {
         json(res, 200, { object: 'list', data: (await models(region, credential)).map(m => modelRow(region, m)) }); return
       }
       if (req.method === 'GET' && route === 'credits') {
-        json(res, 200, await client.fetchCredits(credential)); return
+        const balance = await client.fetchCredits(credential)
+        const creditUsage = options.stateDir === undefined ? undefined : await readCreditUsage(options.stateDir, region)
+        json(res, 200, { ...balance, ...(creditUsage === undefined ? {} : { creditUsage }) }); return
       }
       if (req.method !== 'POST' || route !== 'responses') {
         fail(res, 405, 'method_not_allowed', 'Unsupported HTTP method'); return
@@ -474,6 +478,9 @@ export function createBridge(options: BridgeOptions) {
           fail(res, 502, 'empty_response', `WorkBuddy ${region} returned an empty response (reasoning only); retry the request`)
           return
         }
+        if (options.stateDir !== undefined) {
+          await recordCreditCharge(options.stateDir, region, extractCreditCharge(completion.usage), realModelId)
+        }
         json(res, 200, chatToResponsesObject(completion, model.id))
       } else {
         const opened = await openUpstream()
@@ -505,6 +512,9 @@ export function createBridge(options: BridgeOptions) {
           await encoder.fail('WorkBuddy returned an empty response (reasoning only); retry the request')
         } else {
           await encoder.finish()
+        }
+        if (!isReasoningOnlyStop(completion) && options.stateDir !== undefined) {
+          await recordCreditCharge(options.stateDir, region, extractCreditCharge(completion.usage), realModelId)
         }
         res.end()
       }
