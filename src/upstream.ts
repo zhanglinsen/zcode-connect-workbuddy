@@ -30,6 +30,8 @@ export type UpstreamErrorKind =
   | 'model_tier'
   /** Upstream restricted THIS account for unusual activity (11140 + displayMsg phrase, dsh #127): credential-level, failover-worthy. */
   | 'account_restricted'
+  /** Content refusal inside the same `11140` family (display text present, restriction phrase absent; dsh semantics): a body decision, failover cannot help. */
+  | 'policy_reject'
   | 'not_found'
   /** HTML 401/403 from the gateway edge (openresty/APISIX), not a business verdict. */
   | 'gateway_auth'
@@ -330,6 +332,60 @@ function isAccountRestrictedBody(body: string): boolean {
   haystack = normalizeVerdictText(haystack)
   return ACCOUNT_RESTRICTED_MARKERS.some(marker => haystack.includes(normalizeVerdictText(marker)))
 }
+
+/** Decoded displayMsg/displayTips (whitespace-normalized); the raw body on parse failure. */
+function decodedVerdictHaystack(body: string): string {
+  const localized = (value: unknown): string => {
+    if (typeof value === 'string') return value
+    if (typeof value === 'object' && value !== null) {
+      const rec = value as Record<string, unknown>
+      return ['zh', 'en', 'zh-hant'].map(k => (typeof rec[k] === 'string' ? rec[k] as string : '')).join(' ')
+    }
+    return ''
+  }
+  let displayText: string
+  try {
+    const parsed = JSON.parse(body) as Record<string, unknown>
+    displayText = [localized(parsed['displayMsg']), localized(parsed['displayTips'])].join(' ')
+  } catch {
+    return normalizeVerdictText(body)
+  }
+  return normalizeVerdictText(displayText)
+}
+
+/** Decoded displayMsg/displayTips/msg (whitespace-normalized); used for phrase matching, as dsh does. */
+function decodedPhraseHaystack(body: string): string {
+  const localized = (value: unknown): string => {
+    if (typeof value === 'string') return value
+    if (typeof value === 'object' && value !== null) {
+      const rec = value as Record<string, unknown>
+      return ['zh', 'en', 'zh-hant'].map(k => (typeof rec[k] === 'string' ? rec[k] as string : '')).join(' ')
+    }
+    return ''
+  }
+  let haystack: string
+  try {
+    const parsed = JSON.parse(body) as Record<string, unknown>
+    haystack = [localized(parsed['displayMsg']), localized(parsed['displayTips']), typeof parsed['msg'] === 'string' ? parsed['msg'] : ''].join(' ')
+  } catch {
+    haystack = body
+  }
+  return normalizeVerdictText(haystack)
+}
+
+/**
+ * The content-policy member of the `11140` family (dsh #127): a human-facing
+ * display sentence present, restriction phrase absent. `msg` does NOT count
+ * toward "has display text" — every 11140 carries `msg: "request illegal"`, so
+ * a 11140 whose displayMsg/displayTips decode to nothing is an anomalous
+ * envelope and stays `client` (dsh logs a dedicated warning for that shape;
+ * this bridge already logs the full upstream body on every rejection).
+ */
+function isContentPolicyBody(body: string): boolean {
+  if (!statesBusinessCode(body, ACCOUNT_RESTRICTED_CODE)) return false
+  if (decodedVerdictHaystack(body) === '') return false
+  return !ACCOUNT_RESTRICTED_MARKERS.some(marker => decodedPhraseHaystack(body).includes(normalizeVerdictText(marker)))
+}
 /** Retired model id (11102): a fact about the model, not the account. */
 const MODEL_NOT_FOUND_CODE = 11102
 /** Account's plan does not include this model (11158): model entitlement, not a credential failure. */
@@ -523,6 +579,7 @@ export function classifyUpstreamError(status: number, body: string): UpstreamErr
   // switching accounts is the only useful next move. Without this the bridge
   // filed it as `client` and the restricted account kept taking every turn.
   if (isAccountRestrictedBody(body)) return 'account_restricted'
+  if (isContentPolicyBody(body)) return 'policy_reject'
   if (statesBusinessCode(body, MODEL_BUSY_CODE)) return 'model_busy'
   if (statesBusinessCode(body, MODEL_NOT_FOUND_CODE)) return 'model_not_found'
   if (statesBusinessCode(body, MODEL_TIER_CODE)) return 'model_tier'

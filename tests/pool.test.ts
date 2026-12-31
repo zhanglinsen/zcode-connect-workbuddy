@@ -138,3 +138,10 @@ test('pooled store: disabled mode behaves exactly like the plain store', async (
   assert.equal((await pooled.rotate(resolved, 'hard_credit')), undefined)
   assert.deepEqual(await pooled.status(), { state: 'signed-in' })
 })
+
+test('account-restricted probe excludes the account indefinitely (dsh #127)', () => {
+  const probe = { outcome: 'account-restricted' as const, atMs: Date.now() }
+  const exclusion = exclusionOf(probe, Date.now() + 400 * 24 * 3600 * 1000)
+  assert.equal(exclusion?.reason, 'probe-account-restricted')
+  assert.equal(exclusion?.untilMs, Number.POSITIVE_INFINITY)
+})

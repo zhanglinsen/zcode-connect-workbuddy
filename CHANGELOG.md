@@ -2,6 +2,24 @@
 
 按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 组织，版本号遵循 [SemVer](https://semver.org/lang/zh-CN/)。
 
+## [2.25.0] - 2026-12-31
+
+**完全对齐 dsh #127 的 11140 语义（机制一致性补全）**
+
+### Changed
+
+- 新增 `policy_reject` 类别：同码 `11140` 但 displayMsg/displayTips 带人类可读句子、
+  且不含限制短语的**内容拒绝**，归类为 `policy_reject`（HTTP 403、不换号——换号帮不上忙）；
+  displayMsg/displayTips 全空的异常信封保持 `client`（`msg` 不参与「有无显示文本」判定，
+  因为每个 11140 都带 `msg: "request illegal"`）。
+- `account-restricted` 池排除改为**无限期**（此前是 7 天冷却近似）：与 dsh 一致，
+  需桌面重登或申诉成功后人工清除 `pool-<region>.json` 里该指纹的 probe 才恢复。
+
+### Fixed
+
+- 修复 `exclusionOf` 里 `case 'credential-restricted'` 的笔误（应为 `credential-rejected`）：
+  该 case 一直未命中，凭据被拒的账号实际没有获得 6 小时冷却、持续重试上游。
+
 ## [2.24.0] - 2026-12-31
 
 **同步 dsh #127：账号风控限制（11140 +「账号存在异常行为」）换号并长冷却排除**

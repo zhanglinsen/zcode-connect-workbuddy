@@ -73,8 +73,6 @@ export const POOL_RATE_LIMIT_COOLDOWN_MS = 30 * 60_000
 export const POOL_SERVER_COOLDOWN_MS = 60_000
 /** 积分耗尽的冷却：一天（每日额度重置的最小粒度）。 */
 export const POOL_CREDIT_COOLDOWN_MS = 24 * 60 * 60_000
-/** 风控限制的冷却：7 天（对齐 dsh 的「需重登/申诉才能恢复」——无限期排除的近似）。 */
-export const POOL_ACCOUNT_RESTRICTED_COOLDOWN_MS = 7 * 24 * 60 * 60_000
 /** 凭据被上游拒绝（吊销/失效）的冷却：重登录前不值得反复打扰上游。 */
 export const POOL_CREDENTIAL_COOLDOWN_MS = 6 * 60 * 60_000
 
@@ -87,12 +85,15 @@ export const POOL_EXPIRING_WINDOW_MS = 3 * 24 * 60 * 60_000
  */
 export function exclusionOf(probe: WorkBuddyPoolProbe | undefined, nowMs: number): WorkBuddyPoolExclusion | undefined {
   if (probe === undefined) return undefined
+  // 对齐 dsh #127：风控限制是无限期排除（需重登/申诉成功后人工清记录），冷却到期不自动复活。
+  if (probe.outcome === 'account-restricted') {
+    return { reason: 'probe-account-restricted', untilMs: Number.POSITIVE_INFINITY }
+  }
   const cooldownOf = (outcome: WorkBuddyPoolProbeOutcome): number | undefined => {
     switch (outcome) {
       case 'rate-limited': return POOL_RATE_LIMIT_COOLDOWN_MS
       case 'out-of-credit': return POOL_CREDIT_COOLDOWN_MS
-      case 'credential-restricted': return POOL_CREDENTIAL_COOLDOWN_MS
-      case 'account-restricted': return POOL_ACCOUNT_RESTRICTED_COOLDOWN_MS
+      case 'credential-rejected': return POOL_CREDENTIAL_COOLDOWN_MS
       case 'server':
       case 'transport': return POOL_SERVER_COOLDOWN_MS
       case 'ok': return undefined
@@ -107,7 +108,6 @@ export function exclusionOf(probe: WorkBuddyPoolProbe | undefined, nowMs: number
       ...(probe.outcome === 'rate-limited' ? { reason: 'probe-rate-limited' as const }
         : probe.outcome === 'out-of-credit' ? { reason: 'probe-out-of-credit' as const }
         : probe.outcome === 'credential-rejected' ? { reason: 'probe-credential-rejected' as const }
-        : probe.outcome === 'account-restricted' ? { reason: 'probe-account-restricted' as const }
         : { reason: 'probe-server' as const }),
       untilMs,
     }

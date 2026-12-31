@@ -48,6 +48,7 @@ const errorStatus = {
   model_not_found: 502,
   model_tier: 400,
   account_restricted: 403,
+  policy_reject: 403,
   not_found: 404,
   server: 502,
   client: 400,

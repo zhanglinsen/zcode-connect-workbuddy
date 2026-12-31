@@ -520,15 +520,22 @@ const restrictedBody = JSON.stringify({
   displayTips: { en: 'We detected unusual activity on your account.' },
 })
 
-test('11140 with restriction displayMsg classifies account_restricted; content refusals stay client (dsh #127)', () => {
+test('11140 with restriction displayMsg classifies account_restricted; content refusal split per dsh (v2.25.0)', () => {
   assert.equal(classifyUpstreamError(403, restrictedBody), 'account_restricted')
   // \uXXXX-escaped non-ASCII must still match after JSON.parse decoding.
   const escaped = JSON.stringify({ code: 11140, msg: 'request illegal', displayMsg: { zh: '账号存在异常行为，已被限制使用' } })
   assert.equal(classifyUpstreamError(403, escaped), 'account_restricted')
-  // The content-policy member of the same family: 11140 without the restriction phrase.
+  // The content-policy member of the same family: 11140 with display text but no restriction phrase (dsh: policy_reject).
   const content = JSON.stringify({ code: 11140, msg: 'request illegal', displayMsg: { zh: '您的请求包含违规内容' } })
-  assert.equal(classifyUpstreamError(403, content), 'client')
+  assert.equal(classifyUpstreamError(403, content), 'policy_reject')
   // The restriction phrase OUTSIDE a 11140 envelope must not bench an account.
   const wrongCode = JSON.stringify({ code: 500, msg: '账号存在异常行为' })
   assert.equal(classifyUpstreamError(500, wrongCode), 'server')
+})
+
+test('11140 content refusal is policy_reject; bare 11140 envelope stays client (dsh parity)', () => {
+  const content = JSON.stringify({ code: 11140, msg: 'request illegal', displayMsg: { zh: '您的请求包含违规内容' } })
+  assert.equal(classifyUpstreamError(403, content), 'policy_reject')
+  const bare = JSON.stringify({ code: 11140, msg: 'request illegal' })
+  assert.equal(classifyUpstreamError(403, bare), 'client')
 })
