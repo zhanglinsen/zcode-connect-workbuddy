@@ -28,6 +28,8 @@ export type UpstreamErrorKind =
   | 'model_not_found'
   /** Account's plan does not include the model (business code 11158). */
   | 'model_tier'
+  /** Upstream restricted THIS account for unusual activity (11140 + displayMsg phrase, dsh #127): credential-level, failover-worthy. */
+  | 'account_restricted'
   | 'not_found'
   /** HTML 401/403 from the gateway edge (openresty/APISIX), not a business verdict. */
   | 'gateway_auth'
@@ -288,6 +290,46 @@ const HARD_CREDIT_MARKERS: readonly string[] = [
 const CREDITS_EXHAUSTED_CODE = 14018
 /** Model-scoped throttle (14003): the model is busy, not the account. */
 const MODEL_BUSY_CODE = 14003
+/** The `11140` family: content policy vs account restriction share the code; only displayMsg tells them apart. */
+const ACCOUNT_RESTRICTED_CODE = 11140
+/** The two measured spellings of the restriction verdict (dsh #127). */
+const ACCOUNT_RESTRICTED_MARKERS: readonly string[] = [
+  '账号存在异常行为',
+  'restricted due to unusual activity',
+]
+
+/** NFKC, zero-width stripped, whitespace collapsed, lower-cased. */
+function normalizeVerdictText(text: string): string {
+  return text.normalize('NFKC').replace(/[\u200b-\u200d\ufeff]/gu, '').replace(/\s+/gu, ' ').trim().toLowerCase()
+}
+
+/**
+ * The restriction member of the `11140` family (dsh #127). Code-gated: only a
+ * 11140 envelope may reach the phrase test, and the phrase is matched on the
+ * DECODED displayMsg/displayTips/msg fields (an upstream that escapes non-ASCII
+ * as backslash-u sequences must still match), whitespace-normalized. A 11140
+ * without the phrase is an ordinary content refusal and stays `client` here.
+ */
+function isAccountRestrictedBody(body: string): boolean {
+  if (!statesBusinessCode(body, ACCOUNT_RESTRICTED_CODE)) return false
+  const localized = (value: unknown): string => {
+    if (typeof value === 'string') return value
+    if (typeof value === 'object' && value !== null) {
+      const rec = value as Record<string, unknown>
+      return ['zh', 'en', 'zh-hant'].map(k => (typeof rec[k] === 'string' ? rec[k] as string : '')).join(' ')
+    }
+    return ''
+  }
+  let haystack: string
+  try {
+    const parsed = JSON.parse(body) as Record<string, unknown>
+    haystack = [localized(parsed['displayMsg']), localized(parsed['displayTips']), typeof parsed['msg'] === 'string' ? parsed['msg'] : ''].join(' ')
+  } catch {
+    haystack = body
+  }
+  haystack = normalizeVerdictText(haystack)
+  return ACCOUNT_RESTRICTED_MARKERS.some(marker => haystack.includes(normalizeVerdictText(marker)))
+}
 /** Retired model id (11102): a fact about the model, not the account. */
 const MODEL_NOT_FOUND_CODE = 11102
 /** Account's plan does not include this model (11158): model entitlement, not a credential failure. */
@@ -476,6 +518,11 @@ export function classifyUpstreamError(status: number, body: string): UpstreamErr
   // Model-scoped throttle (14003) and retired model id (11102) are facts about
   // the MODEL, not the account: checked before the plain status branches so a
   // 429/400 carrying them is not filed as soft_rate/client.
+  // The account-restriction member of the 11140 family splits BEFORE the plain
+  // 4xx fallback (dsh #127): a restricted credential is an ACCOUNT problem, and
+  // switching accounts is the only useful next move. Without this the bridge
+  // filed it as `client` and the restricted account kept taking every turn.
+  if (isAccountRestrictedBody(body)) return 'account_restricted'
   if (statesBusinessCode(body, MODEL_BUSY_CODE)) return 'model_busy'
   if (statesBusinessCode(body, MODEL_NOT_FOUND_CODE)) return 'model_not_found'
   if (statesBusinessCode(body, MODEL_TIER_CODE)) return 'model_tier'

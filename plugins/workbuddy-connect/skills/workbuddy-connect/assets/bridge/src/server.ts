@@ -47,6 +47,7 @@ const errorStatus = {
   gateway_auth: 401,
   model_not_found: 502,
   model_tier: 400,
+  account_restricted: 403,
   not_found: 404,
   server: 502,
   client: 400,
@@ -71,7 +72,7 @@ function accountIdOf(credential: any): string {
   return String(credential?.uid ?? credential?.domain ?? '')
 }
 /** 会触发换号的错误类别：账号的问题，不是请求的问题。 */
-const SWITCHABLE_KINDS = new Set(['hard_credit', 'soft_rate', 'session_dead', 'server'])
+const SWITCHABLE_KINDS = new Set(['hard_credit', 'soft_rate', 'session_dead', 'server', 'account_restricted'])
 /** Ceiling for the request body kept beside a rejection, in bytes. */
 const CAPTURE_LIMIT = 8 * 1024 * 1024
 

@@ -2,6 +2,21 @@
 
 按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 组织，版本号遵循 [SemVer](https://semver.org/lang/zh-CN/)。
 
+## [2.24.0] - 2026-12-31
+
+**同步 dsh #127：账号风控限制（11140 +「账号存在异常行为」）换号并长冷却排除**
+
+### Fixed
+
+- 实测 Global 会话被上游以 `403 {code:11140, msg:"request illegal", displayMsg:"账号存在异常行为，已被限制使用"}`
+  拒绝时，桥此前归类为 `client` 不换号，被限制的账号反复接管请求，会话持续失败。
+- 新增 `account_restricted` 错误类别（对齐 dsh issue #127）：仅当业务码为 `11140` 且解码后的
+  `displayMsg`/`displayTips`/`msg` 含「账号存在异常行为」或 "restricted due to unusual activity"
+  （NFKC/去零宽/空白归一/小写，unicode 转义解码后仍可匹配）才判定；同码的内容拒绝仍走 `client`，
+  短语出现在非 11140 信封不误判。该类别 HTTP 403、可换号（`SWITCHABLE_KINDS`），池记录
+  `account-restricted` 结论并按 `POOL_ACCOUNT_RESTRICTED_COOLDOWN_MS`（7 天，对齐 dsh 的
+  「需重登/申诉才能恢复」）排除该账号。
+
 ## [2.23.0] - 2026-12-31
 
 **模型选择器显示全池积分合计 + 当前号余额**

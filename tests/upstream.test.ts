@@ -513,3 +513,22 @@ test('CN catalog folds same-name variants with cheapest finite paid fallback and
     assert.deepEqual(kept.map(m => m.id), ['hy4.1-flash-vip', 'unknown-a'])
   } finally { restore() }
 })
+
+const restrictedBody = JSON.stringify({
+  code: 11140, msg: 'request illegal', requestId: 'r1', retry_policy: { retry: false },
+  displayMsg: { en: 'Your account has been restricted due to unusual activity', zh: '账号存在异常行为，已被限制使用' },
+  displayTips: { en: 'We detected unusual activity on your account.' },
+})
+
+test('11140 with restriction displayMsg classifies account_restricted; content refusals stay client (dsh #127)', () => {
+  assert.equal(classifyUpstreamError(403, restrictedBody), 'account_restricted')
+  // \uXXXX-escaped non-ASCII must still match after JSON.parse decoding.
+  const escaped = JSON.stringify({ code: 11140, msg: 'request illegal', displayMsg: { zh: '账号存在异常行为，已被限制使用' } })
+  assert.equal(classifyUpstreamError(403, escaped), 'account_restricted')
+  // The content-policy member of the same family: 11140 without the restriction phrase.
+  const content = JSON.stringify({ code: 11140, msg: 'request illegal', displayMsg: { zh: '您的请求包含违规内容' } })
+  assert.equal(classifyUpstreamError(403, content), 'client')
+  // The restriction phrase OUTSIDE a 11140 envelope must not bench an account.
+  const wrongCode = JSON.stringify({ code: 500, msg: '账号存在异常行为' })
+  assert.equal(classifyUpstreamError(500, wrongCode), 'server')
+})

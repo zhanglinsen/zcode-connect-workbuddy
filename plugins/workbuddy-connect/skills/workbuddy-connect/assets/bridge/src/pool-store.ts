@@ -108,6 +108,8 @@ export function probeOutcomeOf(kind: string): WorkBuddyPoolProbeOutcome | undefi
     case 'soft_rate': return 'rate-limited'
     case 'hard_credit': return 'out-of-credit'
     case 'session_dead': return 'credential-rejected'
+    // 11140 +「账号存在异常行为」（dsh #127）：凭据级风控，换号且长冷却排除。
+    case 'account_restricted': return 'account-restricted'
     case 'server': return 'server'
     // model_busy（14003 模型级限流）、model_not_found（11102 已退役模型 id）、
     // gateway_auth（边缘 HTML 401，不证明凭据吊销）、not_found、client：
