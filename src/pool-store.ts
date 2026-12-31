@@ -280,6 +280,34 @@ export class PooledRegionStore {
 
   private hasBackups(): boolean { return this.backupCredentials.size > 0 }
 
+  /**
+   * 全池积分汇总（只读）：逐个账号实时查余额，失败/过期账号跳过并计数。
+   * 返回 { total, current, accounts }；total 为所有能读到的账号余额之和，
+   * current 为当前活跃（resolve 选中）账号的余额，accounts 为逐号明细（指纹前 8 位）。
+   * 仅在池启用时有意义；池关闭时返回 undefined。
+   */
+  async poolCreditsSummary(): Promise<{ total: number, current?: number, accounts: Array<{ id: string, total?: number, error?: string }> } | undefined> {
+    if (!this.options.enabled) return undefined
+    await this.ensureDiscovered()
+    const members = await this.membersOf(true)
+    const accounts: Array<{ id: string, total?: number, error?: string }> = []
+    let total = 0
+    let current: number | undefined
+    const currentId = this.incumbent ?? pickAccount(members, Date.now(), this.incumbent)?.id
+    for (const member of members) {
+      const id = member.account.id
+      try {
+        const answer = await this.options.client.fetchCredits(member.account.credential)
+        accounts.push({ id: id.slice(0, 8), total: answer.total })
+        total += answer.total
+        if (id === currentId) current = answer.total
+      } catch (error: unknown) {
+        accounts.push({ id: id.slice(0, 8), error: String((error as Error)?.message ?? error).slice(0, 120) })
+      }
+    }
+    return { total: Math.round(total * 100) / 100, ...(current === undefined ? {} : { current }), accounts }
+  }
+
   /** 与单账号存储对齐的状态视图（池模式下附队列摘要，只带指纹前 8 位）。 */
   async status(): Promise<{ state: string, pool?: Array<{ id: string, usable: boolean }> }> {
     const base = await this.options.current.status()

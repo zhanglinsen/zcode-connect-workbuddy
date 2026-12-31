@@ -7,7 +7,7 @@
     "README.md": "4b1a47e819fd7f39082763c7095900a6827cb52f9654524f629d4f3080a1effc",
     "Start-Bridge.cmd": "b47e40da050a76b68ca5ca49b4e1778d291f6a710ec1feabe4bd14e83b219fd4",
     "Uninstall.cmd": "962847364bcb60d4e763ec75b164bd428b6a044177fe6cfe77dfb9bff7cd3de4",
-    "package.json": "d50e47b4867a38c9f3553396f6ebbfd151ff450a53c39956cd59d2261a19a4d2",
+    "package.json": "e23eab3d7480409e640f110a24de199be6a060dc76b3749fd767e7b3b9a5c909",
     "scripts/Daily-Refresh.ps1": "7f6267e6328eae07dac2ad45006898c0c6b22d0255cc665cc4b0aa8807edd317",
     "scripts/Install-BridgeTask.ps1": "d15650c75a2c1a9f19c4539d4c6c2176466dad5b741ef0d6c19efe420044e618",
     "scripts/Install-DailyRefreshTask.ps1": "b5ddffd7c85d36097433fe6a60bd30cd58ed1aa746d8239181f86e24a943bf78",
@@ -34,11 +34,11 @@
     "src/loopback.ts": "87bfa7ad5456dc6277879295baa6f02ff89aca12d0c48a3d42ff34a1259957cf",
     "src/model-aliases.ts": "53f9309277c6bb9c411ff2525da90fdeaedd6aa02ea3d9ca69a2c220d4572c7e",
     "src/opencode.ts": "f3e12fe5c289a1eee3481d630104956c087347900de64958a4d767e37008a012",
-    "src/pool-store.ts": "ddfe64ce32f3bccee36fba9d7431e01127de91ccaaae74ba00bf91cb8df91b6f",
+    "src/pool-store.ts": "b48e3a9efdf407fb54c62d4895b84b7a89704aa4b936f495c6f2a6443627affe",
     "src/pool.ts": "c8b0e9211000d06970085e1c82860d6e4ba186eb4f9681fb96969ca699f49f5f",
     "src/probe.ts": "ad58b8e0c1ce5265011b4579303ae9810e9c8b3d3b284380950b4c2e3dbafe01",
     "src/responses.ts": "317235e7898622e9aaaacad92dfe2221d64c864560dcbaf965d4390a6373db7a",
-    "src/server.ts": "ea59f5dd74ae4520ae27fcf3e7d2bddab490c55c509520164676ffdbb0f9051e",
+    "src/server.ts": "d43429bbb6ca3279dc78965be15dea8b5a5fa93a7fc6860cb51da4d20217d7ba",
     "src/shape.ts": "ed93fd77631978b581428ce4dcacd40fc91451e57ca42aec0c92e391e648c1f1",
     "src/smoke.ts": "cd78bc585f326240b29fc9e7434cefa815459c45809b30a44ddaecc7f236c937",
     "src/sse.ts": "8bf164e1c6e94dbd3fe9ee7bd727ab519cca789e8d4ce3c7a435e4dbb360d163",
@@ -46,6 +46,6 @@
     "src/upstream.ts": "cc683694f9ec514b3e1db26c6d964fe7079421955e21b424733463d386c69f31",
     "src/version.ts": "f22338037b3625ec9fa9ba3865d498a35fcfd72485b49a8f9fece8b726b38e93",
     "src/wbaes.ts": "f553729b0ea8a597a76ca6e0b978743842a4e3dc5b99bed192984bb1bb6c6e8c",
-    "src/zcode.ts": "c87aaec28ae786afa6e53b702d88e1486b404856a7facd4e7c3a9ee203389812"
+    "src/zcode.ts": "87b90a545bf63acbe7c2ccf1e5d6ff3b6e7f72c32a642a3ac8886bb8ee8bb6e9"
   }
 }

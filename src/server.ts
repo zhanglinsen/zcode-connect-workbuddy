@@ -286,7 +286,9 @@ export function createBridge(options: BridgeOptions) {
       if (req.method === 'GET' && route === 'credits') {
         const balance = await client.fetchCredits(credential)
         const creditUsage = options.stateDir === undefined ? undefined : await readCreditUsage(options.stateDir, region)
-        json(res, 200, { ...balance, ...(creditUsage === undefined ? {} : { creditUsage }) }); return
+        const poolStore = options.stores[region] as unknown as { poolCreditsSummary?: () => Promise<unknown> }
+        const pool = typeof poolStore.poolCreditsSummary === 'function' ? await poolStore.poolCreditsSummary().catch(() => undefined) : undefined
+        json(res, 200, { ...balance, ...(creditUsage === undefined ? {} : { creditUsage }), ...(pool === undefined ? {} : { pool }) }); return
       }
       if (req.method !== 'POST' || route !== 'responses') {
         fail(res, 405, 'method_not_allowed', 'Unsupported HTTP method'); return

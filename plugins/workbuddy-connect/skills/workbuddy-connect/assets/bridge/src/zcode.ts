@@ -400,24 +400,30 @@ function pointsAt(rule: JsonRecord, baseUrl: string): boolean {
 }
 
 /** Provider label including remaining credits so the ZCode picker shows balances directly. */
-export function providerDisplayNameWithCredits(region: ZCodeRegion, total: number | undefined): string {
+export function providerDisplayNameWithCredits(region: ZCodeRegion, total: number | undefined, current?: number): string {
   const base = providerDisplayName(region)
   if (total === undefined || !Number.isFinite(total)) return base
   const rounded = Math.round(total * 100) / 100
-  return `${base} · 积分 ${rounded}`
+  if (current === undefined || !Number.isFinite(current)) return `${base} · 积分 ${rounded}`
+  const cur = Math.round(current * 100) / 100
+  return `${base} · 积分 ${rounded}（当前 ${cur}）`
 }
 
-async function fetchBridgeCreditsTotal(baseUrl: string, token: string): Promise<number | undefined> {
+async function fetchBridgeCredits(baseUrl: string, token: string): Promise<{ total?: number, current?: number }> {
   try {
     const response = await fetch(`${baseUrl}/credits`, {
       headers: { Authorization: `Bearer ${token}` },
-      signal: AbortSignal.timeout(30_000),
+      signal: AbortSignal.timeout(60_000),
     })
-    if (!response.ok) return undefined
+    if (!response.ok) return {}
     const body = await response.json() as any
-    return typeof body?.total === 'number' && Number.isFinite(body.total) ? body.total : undefined
+    const pool = body?.pool
+    const total = typeof pool?.total === 'number' && Number.isFinite(pool.total) ? pool.total
+      : typeof body?.total === 'number' && Number.isFinite(body.total) ? body.total : undefined
+    const current = typeof pool?.current === 'number' && Number.isFinite(pool.current) ? pool.current : undefined
+    return { ...(total === undefined ? {} : { total }), ...(current === undefined ? {} : { current }) }
   } catch {
-    return undefined
+    return {}
   }
 }
 
@@ -466,11 +472,11 @@ export async function installZCode(options: ZCodeInstallOptions): Promise<ZCodeI
   const regions = regionsFor(options.regions)
   const configPath = options.configPath ?? defaultProviderConfigPath()
   const catalogs = new Map<ZCodeRegion, { models: BridgeModel[], free: number }>()
-  const creditsTotals = new Map<ZCodeRegion, number | undefined>()
+  const creditsTotals = new Map<ZCodeRegion, { total?: number, current?: number }>()
   for (const region of regions) {
     const baseUrl = bridgeRegionBaseUrl(options.bridgeUrl, region)
     catalogs.set(region, await fetchBridgeModels(baseUrl, options.token, region, options.freeOnly === true))
-    creditsTotals.set(region, await fetchBridgeCreditsTotal(baseUrl, options.token))
+    creditsTotals.set(region, await fetchBridgeCredits(baseUrl, options.token))
   }
 
   const before = await readConfig(configPath)
@@ -496,7 +502,8 @@ export async function installZCode(options: ZCodeInstallOptions): Promise<ZCodeI
     if (options.stateDir !== undefined) await writeModelAliasRegion(options.stateDir, region, aliases)
     const modelIds = catalog.models.map(model => aliases.get(model.id) ?? model.id)
     const providerId = providerIdFor(region)
-    const nextProvider = { ...providerRule(providerId, region, baseUrl, options.token, modelIds), providerName: providerDisplayNameWithCredits(region, creditsTotals.get(region)) }
+    const credits = creditsTotals.get(region)
+    const nextProvider = { ...providerRule(providerId, region, baseUrl, options.token, modelIds), providerName: providerDisplayNameWithCredits(region, credits?.total, credits?.current) }
     const ownedModelRules = catalog.models.map(model => modelRule(providerId, model, aliases.get(model.id) ?? model.id))
 
     const previousIndex = rules.findIndex(rule => isOwnProvider(rule, providerId))

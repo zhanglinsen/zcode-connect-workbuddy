@@ -2,6 +2,18 @@
 
 按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 组织，版本号遵循 [SemVer](https://semver.org/lang/zh-CN/)。
 
+## [2.23.0] - 2026-12-31
+
+**模型选择器显示全池积分合计 + 当前号余额**
+
+### Changed
+
+- `PooledRegionStore.poolCreditsSummary()`：池启用时逐个账号实时查 `fetchCredits` 汇总
+  `{ total, current, accounts }`（失败账号跳过并带 error 明细，指纹仅前 8 位）；桥 `/<region>/v1/credits`
+  透出 `pool` 字段（池关闭时无）。
+- `install` 的供应商显示名改为 `WorkBuddy CN · 积分 <全池合计>（当前 <当前号余额>）`，
+  无池数据时回落 `WorkBuddy CN · 积分 <当前号>`，读不到时回落原名。
+
 ## [2.22.0] - 2026-12-30
 
 **WorkBuddy 积分可见（对齐 dsh 积分展示在 ZCode 边界内的能力）**
